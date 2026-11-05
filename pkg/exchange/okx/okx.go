@@ -1139,10 +1139,10 @@ func (o *OKXExchange) reconcileFills() {
 		return
 	}
 
-	// Query OKX closed orders via REST
-	since := strconv.FormatInt((lastTS-60)*1000, 10) // ms, 60s overlap
-	nowMS := strconv.FormatInt(now*1000, 10)
-	endpoint := fmt.Sprintf("/api/v5/trade/orders-history-archive?instType=SWAP&after=%s&before=%s&limit=20", since, nowMS)
+	// Query OKX closed orders via REST.
+	// FIX(11-05): after/before params filter results to empty (verified live on
+	// both semantics) — fetch without them and filter client-side by uTime.
+	endpoint := "/api/v5/trade/orders-history-archive?instType=SWAP&limit=20"
 	data, err := o.request("GET", endpoint, nil)
 	if err != nil {
 		log.Debug().Err(err).Msg("Fill reconciliation: REST query failed")
@@ -1175,6 +1175,10 @@ func (o *OKXExchange) reconcileFills() {
 	for _, ord := range resp.Data {
 		if ord.State != "filled" {
 			continue
+		}
+		uts, _ := strconv.ParseInt(ord.UTime, 10, 64)
+		if lastTS > 0 && uts <= (lastTS-60)*1000 {
+			continue // outside window; lastTS==0 (first run) = catch-up all
 		}
 		fillSz := parseFloat(ord.Sz)
 		if fillSz == 0 {

@@ -246,7 +246,9 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	// Stop-loss
 	g.stopLossPrice = g.calcStopLoss()
 
-	// Load AI signal if available, otherwise detect trend via EMA
+	// Load AI signal if available, otherwise detect trend via EMA.
+	// NOTE: loadAISignal/detectTrend may trigger rebuildGrid which places orders.
+	// If so, skip the final placeGridOrders to avoid duplicate orders (BUG10).
 	if g.autoTrend {
 		if err := g.loadAISignal(); err != nil {
 			log.Debug().Err(err).Msg("No AI signal file, using EMA trend detection")
@@ -299,6 +301,12 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 		log.Info().Msg("AI signal poll goroutine started (independent of ticker)")
 	}
 
+	// Place initial grid orders — but only if rebuildGrid hasn't already
+	// placed them during loadAISignal/detectTrend above (BUG10 fix).
+	if len(g.activeOrders) > 0 {
+		log.Info().Int("existing_orders", len(g.activeOrders)).Msg("Grid orders already placed during Init (AI/trend), skipping duplicate placeGridOrders")
+		return nil
+	}
 	return g.placeGridOrders()
 }
 
@@ -1599,7 +1607,11 @@ func (g *GridStrategy) Stats() map[string]interface{} {
 	lastPrice := 0.0
 	positions, _ := g.Exchange().GetPositions(g.pair)
 	for _, p := range positions {
-		inventorySize += p.Size
+		signed := p.Size
+		if p.Side == exchange.Sell {
+			signed = -p.Size // net mode short: display signed inventory
+		}
+		inventorySize += signed
 	}
 	if ticker, err := g.Exchange().GetTicker(g.pair); err == nil {
 		lastPrice = ticker.Last

@@ -1150,19 +1150,18 @@ func (o *OKXExchange) reconcileFills() {
 		return
 	}
 
-	var resp struct {
-		Code string `json:"code"`
-		Data []struct {
-			OrdID  string `json:"ordId"`
-			InstID string `json:"instId"`
-			Side   string `json:"side"`
-			Sz     string `json:"sz"`
-			State  string `json:"state"`
-			AvgPx  string `json:"avgPx"`
-			UTime  string `json:"uTime"`
-		} `json:"data"`
+	var rows []struct {
+		OrdID  string `json:"ordId"`
+		InstID string `json:"instId"`
+		Side   string `json:"side"`
+		Sz     string `json:"sz"`
+		State  string `json:"state"`
+		AvgPx  string `json:"avgPx"`
+		UTime  string `json:"uTime"`
 	}
-	if err := json.Unmarshal(data, &resp); err != nil {
+	// FIX(11-05): o.request returns the raw data array, not the wrapped
+	// {code,data} envelope — unmarshal directly into the slice.
+	if err := json.Unmarshal(data, &rows); err != nil {
 		log.Debug().Err(err).Msg("Fill reconciliation: parse failed")
 		o.reconcileMu.Lock()
 		o.lastReconcileTS = now
@@ -1170,7 +1169,7 @@ func (o *OKXExchange) reconcileFills() {
 		return
 	}
 
-	for _, ord := range resp.Data {
+	for _, ord := range rows {
 		if ord.State != "filled" {
 			continue
 		}

@@ -1,16 +1,16 @@
 {
   "pair": "SOL-USDT-SWAP",
-  "high_price": 101.4,
-  "low_price": 91.38,
+  "high_price": 101.69,
+  "low_price": 91.67,
   "spacing_pct": 0.3,
-  "effective_dir": "short",
+  "effective_dir": "both",
   "orders": {},
   "active_orders": {},
   "profit": 0,
   "total_trades": 0,
-  "stop_loss_price": 88.38,
+  "stop_loss_price": 88.67,
   "current_atr": 2.0028571428571444,
-  "start_equity": 1000,
-  "start_time": "2026-11-05T09:15:14.112115461Z",
+  "start_equity": 999.9518472000001,
+  "start_time": "2026-11-05T10:02:37.222676242Z",
   "rebuild_count": 0
 }

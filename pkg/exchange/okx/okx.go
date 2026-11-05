@@ -1132,11 +1132,9 @@ func (o *OKXExchange) reconcileFills() {
 
 	now := time.Now().Unix()
 	if lastTS == 0 {
-		// First run — just record the timestamp
-		o.reconcileMu.Lock()
-		o.lastReconcileTS = now
-		o.reconcileMu.Unlock()
-		return
+		// First run — process all history (fresh-account catch-up; dedup map
+		// guards re-dispatch) instead of silently skipping pre-start fills.
+		log.Info().Msg("Fill reconciliation: first run, catching up recent fills")
 	}
 
 	// Query OKX closed orders via REST.

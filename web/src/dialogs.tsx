@@ -169,6 +169,44 @@ export function EditDialog({ grid, onClose, onDone }: { grid: Grid; onClose: () 
   )
 }
 
+const EFFECT: Record<string, string> = {
+  auto: '按当前趋势选做多、做空或双向，之后随趋势切换。做多和做空互换时，可能会按市价平掉反向仓位。',
+  both: '现价上下都挂单，已有仓位保留。',
+  long: '只在现价下方挂买单，用卖单止盈。',
+  short: '只在现价上方挂卖单，用买单止盈。',
+}
+
+export function DirectionDialog({ grid, aiOn, onClose, onDone }: { grid: Grid; aiOn: boolean; onClose: () => void; onDone: Done }) {
+  const [direction, setDirection] = useState(grid.direction)
+  const { busy, error, run, clear } = useAction()
+  const conflict = error?.status === 409
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    void run(async () => {
+      await api('/api/grids/direction', { pair: grid.pair, direction, close_opposite: conflict })
+      onDone(`${grid.pair} 已改为${DIRECTION[direction]}`)
+    })
+  }
+  return (
+    <Modal title={`修改方向 ${grid.pair}`} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-4">
+        <Field label="方向">
+          <select className="field text-sm" disabled={busy} value={direction} onChange={e => { setDirection(e.target.value); clear() }}>
+            {Object.entries(DIRECTION).map(([v, t]) => <option key={v} value={v}>{t}{v === grid.direction ? '（当前）' : ''}</option>)}
+          </select>
+        </Field>
+        <p className="text-[13px] leading-relaxed">{EFFECT[direction]}{direction === 'auto' && (aiOn ? '趋势由 AI 判断，没有有效结果时用内置趋势判断。' : '趋势由信号文件或内置趋势判断决定。')}</p>
+        <p className="text-dim text-xs">网格不用停止，盈亏和亏损上限会接着算。方向有变化时，挂单会撤掉重挂。</p>
+        <ErrorText>{error?.message}</ErrorText>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn" onClick={onClose}>取消</button>
+          <button className={`btn ${conflict ? 'border-red-500 bg-red-600 text-white' : 'btn-primary'}`} disabled={busy || direction === grid.direction}>{busy ? '处理中' : conflict ? '平仓并切换' : '确认修改'}</button>
+        </div>
+      </form>
+    </Modal>
+  )
+}
+
 export function StopDialog({ action: { kind, grid }, onClose, onDone }: { action: Action; onClose: () => void; onDone: Done }) {
   const { busy, error, run } = useAction()
   const s = grid.stats

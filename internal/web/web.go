@@ -17,6 +17,7 @@ import (
 	"github.com/bengalm/mkk/pkg/paper"
 	"github.com/bengalm/mkk/pkg/repository"
 	"github.com/bengalm/mkk/pkg/strategy"
+	"github.com/bengalm/mkk/pkg/strategy/grid"
 	"github.com/bengalm/mkk/pkg/trader"
 	"github.com/rs/zerolog/log"
 )
@@ -96,6 +97,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/grids/recommend", s.control(s.handleRecommend))
 	s.mux.HandleFunc("POST /api/grids/start", s.control(s.handleGridStart))
 	s.mux.HandleFunc("POST /api/grids/update", s.control(s.handleGridUpdate))
+	s.mux.HandleFunc("POST /api/grids/direction", s.control(s.handleGridDirection))
 	s.mux.HandleFunc("POST /api/grids/stop", s.control(s.handleGridStop))
 
 	// API endpoints
@@ -132,6 +134,7 @@ func (s *Server) handleGrids(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]interface{}{"available": s.grids != nil, "control": s.grids != nil && s.token != "", "grids": []gridmgr.View{}}
 	if s.grids != nil {
 		resp["testnet"] = s.grids.Testnet()
+		resp["daily"] = s.grids.Daily()
 		resp["grids"] = s.grids.List()
 	}
 	s.jsonResponse(w, resp)
@@ -181,6 +184,26 @@ func (s *Server) handleGridUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.jsonResponse(w, plan)
+}
+
+func (s *Server) handleGridDirection(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Pair          string `json:"pair"`
+		Direction     string `json:"direction"`
+		CloseOpposite bool   `json:"close_opposite"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.errorResponse(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	switch err := s.grids.SetDirection(req.Pair, req.Direction, req.CloseOpposite); {
+	case errors.Is(err, grid.ErrOppositePosition):
+		s.errorResponse(w, http.StatusConflict, err.Error())
+	case err != nil:
+		s.errorResponse(w, http.StatusBadRequest, err.Error())
+	default:
+		s.jsonResponse(w, map[string]bool{"ok": true})
+	}
 }
 
 func (s *Server) handleGridStop(w http.ResponseWriter, r *http.Request) {

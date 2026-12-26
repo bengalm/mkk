@@ -14,7 +14,8 @@ export interface Settings {
 }
 export type Status = 'running' | 'paused' | 'busy' | 'closing' | 'halted' | 'error'
 export interface Grid extends Settings { status: Status; error?: string; stats?: Stats }
-export interface Grids { available: boolean; control: boolean; testnet?: boolean; grids: Grid[] }
+export interface Grids { available: boolean; control: boolean; testnet?: boolean; daily?: Daily; grids: Grid[] }
+export interface Daily { pnl: number; limit: number; locked: boolean }
 export interface Candidate { pair: string; name: string; price: number; market_cap: number; unit_usdt: number }
 export interface Candidates { candidates: Candidate[] | null; live: boolean }
 export interface Trade { id: string; pair: string; side: 'buy' | 'sell'; price: number; amount: number; pnl: number; fee: number; timestamp: string }

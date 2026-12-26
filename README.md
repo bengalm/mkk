@@ -141,6 +141,7 @@ func init() {
 | `POST /api/grids/recommend` | Suggested parameters, `{"pair": "SOL-USDT-SWAP", "ai": false}` (needs `server.token`) |
 | `POST /api/grids/start` | Start a grid (needs `server.token`) |
 | `POST /api/grids/update` | Preview or change amount and loss limit (needs `server.token`) |
+| `POST /api/grids/direction` | Change the direction of a running grid, `{"pair": "SOL-USDT-SWAP", "direction": "auto", "close_opposite": false}`; 409 if an opposite position must be closed first (needs `server.token`) |
 | `POST /api/grids/stop` | Stop a grid (needs `server.token`) |
 | `GET /api/candles?pair=BTC-USDT&timeframe=1h` | Candle data |
 | `GET /` | Web dashboard |
@@ -153,7 +154,8 @@ func init() {
 - **R:R Filter**: Reject signals below minimum risk/reward ratio
 - **Max Open Positions**: Limit concurrent positions
 
-The limits above apply to signal strategies (DCA, RSI). When the drawdown limit
+The limits above apply to signal strategies (DCA, RSI). Grids have their own
+[loss limits](#several-grids-at-once), and share the daily one. When the drawdown limit
 is hit, the engine closes all positions, including the grid's, and retries until
 that succeeds.
 
@@ -185,14 +187,20 @@ where more grids can be started and stopped while it runs.
   the moment the grid was started, and closes only that grid. Funding fees are not
   included. `risk.max_drawdown_pct` still watches the whole account and closes
   **all** grids; raise it if it should only be a last resort.
+- **Daily loss limit**: `risk.max_daily_loss` (USDT, default 30, 0 = off for grids)
+  adds up what all grids realized today, after trading fees, by the server's local
+  date. Unrealized losses and funding fees are not included. When it is reached,
+  **all** grids are closed at market and none can be started until the next day,
+  also after a restart (`grid_daily.json`). They do not start again by themselves.
+  Trades you make by hand on a pair that has a grid count too.
 - **Amount**: for grids with an amount in USDT, the position is kept within
   margin × leverage. At that limit only orders that reduce it are placed.
 
 #### Changing the amount of a running grid
 
 "改金额" shows the effect first and changes nothing until you confirm. Prices of
-the orders stay, only their size changes. Other settings need a stop and a new
-start.
+the orders stay, only their size changes. Apart from the direction (below), other
+settings need a stop and a new start.
 
 | Case | What happens |
 |------|--------------|
@@ -206,6 +214,18 @@ start.
 Changing the grid from `config.yaml` this way moves it to `grids.json`: later edits
 to its section in `config.yaml` no longer apply to that pair until you remove its
 entry from `grids.json`.
+
+#### Changing the direction of a running grid
+
+"改方向" switches between automatic, two-way, long and short. The grid keeps running,
+and its profit and loss limit go on counting; orders are re-placed if the effective
+direction changes. If the position is against a fixed long or short, you are asked
+first, because it has to be closed at market. With "自动判断" the current trend applies
+at once, and an AI switch between long and short closes an opposite position without
+asking. A grid paused by volatility cannot be changed until it resumes. This too moves
+the grid from `config.yaml` to `grids.json`.
+
+#### More
 
 - **AI trend**: see [AI trend](#ai-trend).
 - **AI signal files** (without `ai.api_key`): `ai_signal.json` applies to the `config.yaml` pair only. Others
@@ -295,6 +315,8 @@ completions protocol works too.
 - **Failures**: retried after 5 minutes while the grid keeps running. A signal is
   valid for two intervals plus 10 minutes; after that the built-in trend detection
   decides. Answers that are not valid are discarded.
+  After three failures in a row you get one Telegram message (if configured), and
+  another when it works again.
 - **Restart**: the last signal is kept in `ai_signal_direct_<PAIR>.json` and reused
   while it is valid. With a key set, the older `ai_signal.json` files are not read.
 

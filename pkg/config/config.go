@@ -81,8 +81,6 @@ type RiskConfig struct {
 	MaxOpenPositions int     `yaml:"max_open_positions"`
 	DefaultLeverage  int     `yaml:"default_leverage"`
 	MinRiskReward    float64 `yaml:"min_risk_reward"`
-	MaxLossPerTrade  float64 `yaml:"max_loss_per_trade"` // hard cap per trade (e.g. 15)
-	DailyMaxTrades   int     `yaml:"daily_max_trades"`
 }
 
 // ServerConfig holds HTTP server settings.
@@ -159,8 +157,6 @@ func DefaultConfig() *Config {
 			MaxOpenPositions: 3,
 			DefaultLeverage:  3,
 			MinRiskReward:    2.0,
-			MaxLossPerTrade:  15,
-			DailyMaxTrades:   2,
 		},
 	}
 }

@@ -402,12 +402,10 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 		log.Info().Msg("Initial grid state saved successfully")
 	}
 
-	// Start independent AI signal polling (not dependent on OnTick/ticker)
-	if g.autoTrend {
-		go g.aiSignalPollLoop()
-		go g.autoShiftPollLoop()
-		log.Info().Msg("AI signal poll goroutine started (independent of ticker)")
-	}
+	// Polling independent of OnTick/ticker. Both do nothing while the direction
+	// is fixed; it can change later.
+	go g.aiSignalPollLoop()
+	go g.autoShiftPollLoop()
 
 	go g.maintenanceLoop()
 	g.syncExchangeStop() // protects a position carried over from before
@@ -537,7 +535,7 @@ func (g *GridStrategy) aiSignalPollLoop() {
 		select {
 		case <-ticker.C:
 			g.opMu.Lock()
-			if g.running() {
+			if g.autoTrend && g.running() {
 				g.reloadAISignalIfChanged()
 			}
 			g.opMu.Unlock()
@@ -564,6 +562,12 @@ func (g *GridStrategy) autoShiftPollLoop() {
 	for {
 		select {
 		case <-pollTicker.C:
+			g.opMu.Lock()
+			auto := g.autoTrend
+			g.opMu.Unlock()
+			if !auto {
+				continue
+			}
 			tk, err := g.Exchange().GetTicker(g.pair)
 			if err != nil {
 				log.Debug().Err(err).Msg("[autoShift poll] GetTicker failed")
@@ -1663,7 +1667,7 @@ func (g *GridStrategy) rebuildGrid(reason string) error {
 	}
 	// Direction changes and resumes must not be skipped: the live orders would
 	// stay on the old side (or be missing) while the state says otherwise.
-	mandatory := reason == "ai_signal_change" || reason == "program_trend_change" || reason == "resume"
+	mandatory := reason == "ai_signal_change" || reason == "program_trend_change" || reason == "direction_setting" || reason == "resume"
 	if !mandatory && g.inRebuildCooldown() {
 		log.Debug().Str("reason", reason).Msg("Rebuild skipped (cooldown)")
 		return nil

@@ -2,7 +2,7 @@ import type { Grid } from './api'
 import { DIRECTION, STATUS, coin, price, signed, tone } from './format'
 import { Card, Empty } from './ui'
 
-export type Action = { kind: 'edit' | 'keep' | 'close' | 'remove'; grid: Grid }
+export type Action = { kind: 'edit' | 'direction' | 'keep' | 'close' | 'remove'; grid: Grid }
 
 /** Share of the loss limit already used; severity also shows as text beside it. */
 function LossMeter({ loss, limit }: { loss: number; limit: number }) {
@@ -18,13 +18,13 @@ function LossMeter({ loss, limit }: { loss: number; limit: number }) {
   )
 }
 
-export function GridTable({ grids, available, control, busy, selected, onSelect, onAction, onCreate }: {
-  grids: Grid[]; available: boolean; control: boolean; busy: boolean; selected?: string
+export function GridTable({ grids, available, control, busy, locked, selected, onSelect, onAction, onCreate }: {
+  grids: Grid[]; available: boolean; control: boolean; busy: boolean; locked: boolean; selected?: string
   onSelect: (pair: string) => void; onAction: (a: Action) => void; onCreate: () => void
 }) {
   return (
     <Card title="网格策略" note={available ? `${grids.length} 个${grids.length > 1 ? '，点一行查看它的走势和详情' : ''}` : undefined}
-      actions={control && <button className="btn btn-primary" disabled={busy} onClick={onCreate}>新建网格</button>}>
+      actions={control && <button className="btn btn-primary" disabled={busy || locked} title={locked ? '今天的亏损达到上限，明天才能新建' : undefined} onClick={onCreate}>新建网格</button>}>
       {!grids.length ? (
         <Empty>{available ? '还没有网格' : '没有网格在运行。用 mkk trade grid 启动程序后，这里会显示网格。'}</Empty>
       ) : (
@@ -68,6 +68,7 @@ export function GridTable({ grids, available, control, busy, selected, onSelect,
                       <td><div className="flex gap-1.5">
                         {idle ? act('remove', '移除') : <>
                           {g.status !== 'closing' && s && act('edit', '改金额')}
+                          {g.status !== 'closing' && s && act('direction', '改方向')}
                           {g.status !== 'closing' && act('keep', '停止')}
                           {act('close', '停止并平仓', 'text-loss-ink')}
                         </>}

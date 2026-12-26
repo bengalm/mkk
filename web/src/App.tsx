@@ -3,7 +3,7 @@ import { AICard } from './AICard'
 import { ScreenCard } from './ScreenCard'
 import { token, usePoll, type AIState, type Day, type Grid, type Grids, type Params, type Trade } from './api'
 import { DailyCard, EquityCard, PriceCard } from './charts'
-import { CreateDialog, EditDialog, StopDialog } from './dialogs'
+import { CreateDialog, DirectionDialog, EditDialog, StopDialog } from './dialogs'
 import { clock, coin, money, price, runtime, signed, stamp, tone, DIRECTION, TREND } from './format'
 import { GridTable, type Action } from './GridTable'
 import { Card, Empty, ErrorText, Field } from './ui'
@@ -140,16 +140,19 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
         {toast.text}<button className="text-xs underline" onClick={() => setToast(undefined)}>关闭</button></div>}
       {d?.available && !d.control && <p className="text-dim text-xs">只读模式：在 config.yaml 设置 server.token 并重启后，才能在这里启动和停止网格。</p>}
 
+      {d?.daily?.locked && <div role="alert" className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-2.5 text-red-200">
+        今天的网格亏损达到每日上限 {money(d.daily.limit)} USDT（目前已实现 {signed(d.daily.pnl)}），全部网格已停止并平仓。明天可以在这里重新启动。</div>}
+
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <Kpi label="账户权益（USDT）" value={equity ? money(equity) : '—'} />
-        <Kpi label="今日已实现（USDT）" value={days.data === undefined ? '—' : signed(today?.net_pnl ?? 0)} cls={tone(today?.net_pnl ?? 0)} sub={today ? `${today.trades} 笔成交` : '今天没有成交'} />
+        <Kpi label="今日已实现（USDT）" value={days.data === undefined ? '—' : signed(today?.net_pnl ?? 0)} cls={tone(today?.net_pnl ?? 0)} sub={`${today ? `${today.trades} 笔成交` : '今天没有成交'}${d?.daily?.limit ? `，亏 ${d.daily.limit} 停止` : ''}`} />
         <Kpi label="运行网格盈亏（USDT）" value={ready ? signed(pnl) : '—'} cls={tone(pnl)} sub={invested > 0 && `投入的 ${signed(pnl / invested * 100)}%`} />
         <Kpi label="浮动盈亏（USDT）" value={ready ? signed(unrealized) : '—'} cls={tone(unrealized)} sub={`${active.filter(g => g.stats!.inventory_size).length} 个持仓`} />
         <Kpi label="投入资金（USDT）" value={ready ? money(invested) : '—'} sub={equity > 0 && `权益的 ${(invested / equity * 100).toFixed(1)}%`} />
         <Kpi label="运行中的网格" value={ready ? String(grids.filter(g => g.status === 'running').length) : '—'} sub={`共 ${grids.length} 个，挂单 ${sum(g => g.stats!.active_orders)} 个`} />
       </div>
 
-      <GridTable grids={grids} available={d?.available ?? true} control={!!d?.control} busy={!!dialog} selected={selected?.pair}
+      <GridTable grids={grids} available={d?.available ?? true} control={!!d?.control} busy={!!dialog} locked={!!d?.daily?.locked} selected={selected?.pair}
         onSelect={setPicked} onAction={setDialog} onCreate={() => setDialog({ kind: 'create' })} />
 
       {d?.available && <ScreenCard control={d.control} aiOn={!!ai.data?.configured} onUse={(pair, params) => setDialog({ kind: 'create', pair, params })} />}
@@ -166,6 +169,7 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
       {dialog?.kind === 'create' && <CreateDialog testnet={!!d?.testnet} aiOn={!!ai.data?.configured} preset={dialog.pair ? { pair: dialog.pair, params: dialog.params } : undefined} onClose={close} onDone={done} />}
       {dialog && dialog.kind !== 'create' && (dialog.kind === 'edit'
         ? <EditDialog grid={dialog.grid} onClose={close} onDone={done} />
+        : dialog.kind === 'direction' ? <DirectionDialog grid={dialog.grid} aiOn={!!ai.data?.configured} onClose={close} onDone={done} />
         : <StopDialog action={dialog} onClose={close} onDone={done} />)}
     </div>
   )

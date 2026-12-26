@@ -83,6 +83,11 @@ type Options struct {
 	Dir      string                 // where state files are kept
 	Testnet  bool
 	OnFill   func(exchange.Trade) // called once per fill, on any pair
+	Notify   func(string)         // optional, for messages to the user
+
+	// MaxDailyLoss ends all grids for the day once they realized this loss
+	// together, in USDT after fees; 0 = off.
+	MaxDailyLoss float64
 
 	// Analyst, if set, replaces the signal files for grids with direction auto.
 	Analyst   Analyst
@@ -95,6 +100,7 @@ type slot struct {
 	set        Settings
 	fromConfig bool // runs with the parameters of config.yaml
 	halted     bool // ended itself, for example by stop-loss
+	byDaily    bool // halted by the daily loss limit
 	busy       bool // being started or stopped
 	err        string
 	run        *runner
@@ -125,6 +131,7 @@ type Manager struct {
 
 	market market
 	charts charts
+	daily  daily
 
 	screen screening
 	askMu  sync.Mutex // held during a request to the model
@@ -134,6 +141,8 @@ type Manager struct {
 	aiMu      sync.Mutex // guards the fields below; may be taken while holding mu, never the other way round
 	aiMinutes int
 	advice    map[string]*advice
+
+	aiTick, aiRetry time.Duration // shorter in tests
 }
 
 // savedState is the content of grids.json.
@@ -141,6 +150,9 @@ type savedState struct {
 	Grids     []savedGrid `json:"grids"`
 	ConfigOff string      `json:"config_off,omitempty"`
 	AIMinutes *int        `json:"ai_interval_min,omitempty"`
+	// ConfigHalted: the daily loss limit ended the config.yaml grid. Unlike after
+	// a stop-loss, a restart must not start it again.
+	ConfigHalted bool `json:"config_halted,omitempty"`
 }
 
 type savedGrid struct {
@@ -155,6 +167,8 @@ func New(opt Options) *Manager {
 	}
 	return &Manager{
 		aiMinutes:  opt.AIMinutes,
+		aiTick:     10 * time.Second,
+		aiRetry:    aiRetry,
 		advice:     make(map[string]*advice),
 		opt:        opt,
 		configPair: strategy.GetStringParam(opt.Config, "pair", ""),
@@ -176,6 +190,7 @@ func (m *Manager) Run(quit <-chan struct{}) error {
 	if err := m.opt.Exchange.SubscribeOrders(m.onFill); err != nil {
 		return fmt.Errorf("subscribe to fills: %w", err)
 	}
+	go m.watchDaily(quit)
 	m.startPending()
 	if m.opt.Analyst != nil {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -198,6 +213,13 @@ func (m *Manager) Run(quit <-chan struct{}) error {
 }
 
 func (m *Manager) load() error {
+	account := "live"
+	if m.opt.Testnet {
+		account = "demo"
+	}
+	if err := m.daily.load(m.path("grid_daily.json"), account); err != nil {
+		return err
+	}
 	var st savedState
 	data, err := os.ReadFile(m.path("grids.json"))
 	switch {
@@ -224,7 +246,11 @@ func (m *Manager) load() error {
 		m.slots[g.Pair] = &slot{set: g.Settings, halted: g.Halted}
 	}
 	if p := m.configPair; p != "" && m.slots[p] == nil && m.configOff != p {
-		m.slots[p] = &slot{set: m.configSettings(), fromConfig: true}
+		s := &slot{set: m.configSettings(), fromConfig: true}
+		if st.ConfigHalted {
+			s.halted, s.byDaily, s.err = true, true, dailyHaltText
+		}
+		m.slots[p] = s
 	}
 	return nil
 }
@@ -235,6 +261,8 @@ func (m *Manager) save() {
 	for _, s := range m.slots {
 		if !s.fromConfig {
 			st.Grids = append(st.Grids, savedGrid{Settings: s.set, Halted: s.halted})
+		} else if s.byDaily {
+			st.ConfigHalted = true
 		}
 	}
 	sort.Slice(st.Grids, func(i, j int) bool { return st.Grids[i].Pair < st.Grids[j].Pair })
@@ -301,7 +329,7 @@ func (m *Manager) strategyConfig(set Settings, fromConfig bool) map[string]inter
 
 // startPending starts every slot that should be running but is not.
 func (m *Manager) startPending() {
-	if !m.opt.Engine.IsRunning() {
+	if !m.opt.Engine.IsRunning() || m.Daily().Locked {
 		return
 	}
 	m.mu.Lock()
@@ -329,6 +357,7 @@ func (m *Manager) launch(s *slot, resetLoss bool) error {
 	set, fromConfig := s.set, s.fromConfig
 	m.mu.Unlock()
 
+	m.daily.addPair(set.Pair)
 	config := m.strategyConfig(set, fromConfig)
 	config["reset_loss"] = resetLoss
 	err := m.opt.Engine.AddStrategy(r.grid, config)
@@ -386,6 +415,7 @@ func (m *Manager) onFill(t exchange.Trade) {
 	if m.opt.OnFill != nil {
 		m.opt.OnFill(t)
 	}
+	m.countFill(t)
 	m.mu.Lock()
 	var r *runner
 	if s := m.slots[t.Pair]; s != nil {
@@ -401,6 +431,9 @@ func (m *Manager) onFill(t exchange.Trade) {
 // position that already exists on the pair.
 func (m *Manager) Start(set Settings, adopt bool) error {
 	if err := set.validate(); err != nil {
+		return err
+	}
+	if err := m.dailyError(); err != nil {
 		return err
 	}
 	if !m.opt.Engine.IsRunning() {

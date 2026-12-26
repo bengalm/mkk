@@ -60,7 +60,7 @@ export function AICard({ ai, grids, control, refresh }: { ai?: AIState; grids: G
         : <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{ai.pairs.map(a => <Item key={a.pair} a={a} />)}</ul>}
       {ai.configured && !ai.interval_min && ai.pairs.length > 0 && <p className="text-dim mt-2 text-xs">已关闭。当前判断过期后，方向由内置趋势判断决定。</p>}
       {ai.configured && fixed.length > 0 && <p className="text-dim mt-2 text-xs">
-        不参与分析：{fixed.map(g => `${coin(g.pair)}（固定${DIRECTION[g.direction] ?? g.direction}）`).join('、')}。想用 AI 趋势，请停止后用「自动判断」重新建。
+        不参与分析：{fixed.map(g => `${coin(g.pair)}（固定${DIRECTION[g.direction] ?? g.direction}）`).join('、')}。想用 AI 趋势，在网格列表点「改方向」，选「自动判断」。
       </p>}
     </Card>
   )

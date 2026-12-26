@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"html"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -351,6 +352,15 @@ func tradeCmd() *cobra.Command {
 					Testnet:   cfg.Exchange.Testnet,
 					OnFill:    saveTrade,
 					AIMinutes: cfg.AI.IntervalMinutes,
+
+					MaxDailyLoss: cfg.Risk.MaxDailyLoss,
+				}
+				if tn != nil {
+					opt.Notify = func(text string) {
+						if err := tn.Send(html.EscapeString(text)); err != nil {
+							log.Error().Err(err).Msg("Failed to send notification")
+						}
+					}
 				}
 				if cfg.AI.Enabled() {
 					opt.Analyst = ai.New(ai.Config{

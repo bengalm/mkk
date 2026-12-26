@@ -23,6 +23,7 @@ const (
 	maxAIMinutes     = 12 * 60
 
 	aiRetry = 5 * time.Minute  // after a failure
+	aiAlert = 3                // failures in a row before the user is told
 	aiPause = 30 * time.Second // between requests asked for by hand
 )
 
@@ -113,8 +114,9 @@ func (m *Manager) schedule(a *advice) {
 // advise asks for the trend of each grid when it is due, one at a time: the
 // providers limit parallel requests.
 func (m *Manager) advise(ctx context.Context) {
-	t := time.NewTicker(10 * time.Second)
+	t := time.NewTicker(m.aiTick)
 	defer t.Stop()
+	failures := 0 // in a row, over all pairs: they share the provider
 	for {
 		for pair, r := range m.autoGrids() {
 			m.aiMu.Lock()
@@ -132,7 +134,7 @@ func (m *Manager) advise(ctx context.Context) {
 			m.aiMu.Lock()
 			a.busy, a.tried = false, time.Now()
 			if err != nil {
-				a.err, a.next = err.Error(), time.Now().Add(aiRetry)
+				a.err, a.next = err.Error(), time.Now().Add(m.aiRetry)
 			} else {
 				a.err, a.signal = "", sig
 				m.schedule(a)
@@ -140,8 +142,18 @@ func (m *Manager) advise(ctx context.Context) {
 			m.aiMu.Unlock()
 			if err != nil {
 				log.Warn().Err(err).Str("pair", pair).Msg("AI trend request failed, will retry")
+				if errors.Is(err, errAIStopped) {
+					continue
+				}
+				if failures++; failures == aiAlert {
+					m.notify(fmt.Sprintf("⚠️ AI 趋势连续 %d 次请求失败：%v。会继续重试；现有判断过期后，网格改用内置趋势判断。", failures, err))
+				}
 				continue
 			}
+			if failures >= aiAlert {
+				m.notify("✅ AI 趋势请求已恢复正常。")
+			}
+			failures = 0
 			r.grid.ReloadSignal()
 			m.dropViews()
 		}
@@ -172,7 +184,7 @@ func (m *Manager) ask(ctx context.Context, pair string, a *advice) (*grid.AISign
 	minutes := m.aiMinutes
 	m.aiMu.Unlock()
 	if minutes == 0 {
-		return nil, errors.New("AI 分析已关闭，这次的结果没有采用")
+		return nil, errAIStopped
 	}
 	now := time.Now().UTC()
 	// Valid for two intervals and a bit, so one failed request changes nothing

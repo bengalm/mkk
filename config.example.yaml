@@ -51,7 +51,7 @@ strategy:
 
 risk:
   max_position_usdt: 100    # USDT
-  max_daily_loss: 30        # USDT
+  max_daily_loss: 30        # USDT, all grids together: realized today after fees; closes ALL grids, no new ones until tomorrow (local time); 0 = off for grids
   max_drawdown_pct: 15      # % of the whole account; closes ALL grids
   max_open_positions: 3
   default_leverage: 5

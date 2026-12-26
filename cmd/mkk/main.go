@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	_ "github.com/bengalm/mkk/pkg/strategy/dca"
@@ -16,6 +17,7 @@ import (
 	"github.com/bengalm/mkk/pkg/eventbus"
 	"github.com/bengalm/mkk/pkg/exchange"
 	"github.com/bengalm/mkk/pkg/exchange/okx"
+	"github.com/bengalm/mkk/pkg/gridmgr"
 	"github.com/bengalm/mkk/pkg/logger"
 	"github.com/bengalm/mkk/pkg/notifier"
 	"github.com/bengalm/mkk/pkg/paper"
@@ -218,7 +220,7 @@ func paperCmd() *cobra.Command {
 			}
 
 			// Start web dashboard in background
-			startWebServer(cfg, repo, nil, paperEngine, nil)
+			startWebServer(cfg, repo, nil, paperEngine, nil, nil)
 
 			// Wait for shutdown
 			waitForShutdown()
@@ -287,8 +289,11 @@ func tradeCmd() *cobra.Command {
 			engine := trader.NewEngine(ex, bus, risk, repo, n)
 
 			stratConfig := strategyConfig(cfg, strategyName)
-			if err := engine.AddStrategy(s, stratConfig); err != nil {
-				log.Fatal().Err(err).Msg("Add strategy")
+			isGrid := strategyName == "grid" // runs on several pairs, see gridmgr
+			if !isGrid {
+				if err := engine.AddStrategy(s, stratConfig); err != nil {
+					log.Fatal().Err(err).Msg("Add strategy")
+				}
 			}
 
 			// Subscribe to strategy signals for notifications
@@ -315,7 +320,7 @@ func tradeCmd() *cobra.Command {
 					case "volatility_resume":
 						emoji = "▶️"
 					}
-					msg := fmt.Sprintf("%s %s", emoji, notif.Reason)
+					msg := fmt.Sprintf("%s [%s] %s", emoji, notif.Pair, notif.Reason)
 					if err := tn.Send(msg); err != nil {
 						log.Error().Err(err).Msg("Failed to send grid notification")
 					}
@@ -327,6 +332,35 @@ func tradeCmd() *cobra.Command {
 			}
 
 			log.Info().Str("strategy", strategyName).Msg("Live trading started")
+
+			saveTrade := func(trade exchange.Trade) {
+				if err := repo.SaveTrade(&trade, trade.PnL, trade.Fee, "grid_fill", strategyName); err != nil {
+					log.Error().Err(err).Str("order_id", trade.ID).Msg("Failed to save trade to DB")
+				}
+			}
+
+			if isGrid {
+				grids := gridmgr.New(gridmgr.Options{
+					Exchange: ex,
+					Engine:   engine,
+					Config:   stratConfig,
+					Dir:      stateDir(),
+					Testnet:  cfg.Exchange.Testnet,
+					OnFill:   saveTrade,
+				})
+				quit := make(chan struct{})
+				startWebServer(cfg, repo, engine, nil, nil, grids)
+				if tn != nil {
+					tn.Send("🚀 <b>MKK Trading Bot Started</b>\nStrategy: grid")
+				}
+				if err := grids.Run(quit); err != nil {
+					log.Fatal().Err(err).Msg("Start grids")
+				}
+				waitForShutdown()
+				close(quit)
+				engine.Stop()
+				return
+			}
 
 			// Subscribe to market data
 			pair := strategy.GetStringParam(stratConfig, "pair", "BTC-USDT")
@@ -342,18 +376,13 @@ func tradeCmd() *cobra.Command {
 			// Subscribe to order fills via private WS
 			if err := ex.SubscribeOrders(func(trade exchange.Trade) {
 				s.OnFill(trade)
-				// Persist trade to DB
-				if repo != nil {
-					if err := repo.SaveTrade(&trade, trade.PnL, trade.Fee, "grid_fill", strategyName); err != nil {
-						log.Error().Err(err).Str("order_id", trade.ID).Msg("Failed to save trade to DB")
-					}
-				}
+				saveTrade(trade)
 			}); err != nil {
 				log.Error().Err(err).Msg("Failed to subscribe to order updates (non-fatal)")
 			}
 
 			// Start web dashboard in background
-			startWebServer(cfg, repo, engine, nil, s)
+			startWebServer(cfg, repo, engine, nil, s, nil)
 
 			// Send startup notification
 			if cfg.Notifier.Enabled() {
@@ -390,7 +419,7 @@ func serveCmd() *cobra.Command {
 			}
 			defer repo.Close()
 
-			srv := web.NewServer(port, repo)
+			srv := web.NewServer(cfg.Server.Host, port, cfg.Server.Token, repo)
 			log.Info().Int("port", port).Msg("Starting web server")
 			if err := srv.Start(); err != nil {
 				log.Fatal().Err(err).Msg("Web server failed")
@@ -455,9 +484,12 @@ func createRepository(cfg *config.Config) *repository.Repository {
 	return repo
 }
 
-func startWebServer(cfg *config.Config, repo *repository.Repository, t *trader.Engine, p *paper.PaperEngine, s strategy.Strategy) {
+func startWebServer(cfg *config.Config, repo *repository.Repository, t *trader.Engine, p *paper.PaperEngine, s strategy.Strategy, g *gridmgr.Manager) {
 	port := cfg.Server.Port
-	srv := web.NewServer(port, repo)
+	srv := web.NewServer(cfg.Server.Host, port, cfg.Server.Token, repo)
+	if g != nil {
+		srv.SetGrids(g)
+	}
 	if t != nil {
 		srv.SetTrader(t)
 	}
@@ -484,6 +516,15 @@ func strategyConfig(cfg *config.Config, name string) map[string]interface{} {
 		}
 	}
 	return make(map[string]interface{})
+}
+
+// stateDir is where grid state is kept: next to the binary.
+func stateDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "."
+	}
+	return filepath.Dir(exe)
 }
 
 func waitForShutdown() {

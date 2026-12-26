@@ -239,8 +239,26 @@ func NewManager() *Manager {
 func (m *Manager) Add(s Strategy) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.strategies[s.Name()] = s
+	m.strategies[key(s)] = s
 	return nil
+}
+
+// Remove forgets a strategy without stopping it.
+func (m *Manager) Remove(s Strategy) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.strategies[key(s)] == s {
+		delete(m.strategies, key(s))
+	}
+}
+
+// key is the strategy's name, or its ID where several instances of the same
+// strategy can run side by side.
+func key(s Strategy) string {
+	if i, ok := s.(interface{ ID() string }); ok {
+		return i.ID()
+	}
+	return s.Name()
 }
 
 // Get retrieves a strategy by name.

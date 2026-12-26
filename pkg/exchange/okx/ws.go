@@ -68,14 +68,37 @@ func (s *wsStream) subscribe(channel, instID string, handler func(json.RawMessag
 	if s.conn == nil {
 		return nil // reconnecting; the new connection subscribes every handler
 	}
-	return s.writeSubscribe(s.conn, key)
+	if err := s.writeSubscribe(s.conn, key); err != nil {
+		// The connection is broken; the read loop will replace it
+		log.Warn().Err(err).Str("stream", s.name).Msg("OKX WS subscribe failed, retrying on reconnect")
+		s.conn.Close()
+	}
+	return nil
+}
+
+// unsubscribe is best effort: without a handler, late messages are ignored.
+func (s *wsStream) unsubscribe(channel, instID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := channel + ":" + instID
+	if _, ok := s.handlers[key]; !ok {
+		return
+	}
+	delete(s.handlers, key)
+	if s.conn != nil {
+		_ = s.write(s.conn, "unsubscribe", key)
+	}
 }
 
 func (s *wsStream) writeSubscribe(conn *websocket.Conn, key string) error {
+	return s.write(conn, "subscribe", key)
+}
+
+func (s *wsStream) write(conn *websocket.Conn, op, key string) error {
 	channel, instID, _ := strings.Cut(key, ":")
 	conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	return conn.WriteJSON(map[string]interface{}{
-		"op":   "subscribe",
+		"op":   op,
 		"args": []map[string]string{{"channel": channel, "instId": instID}},
 	})
 }

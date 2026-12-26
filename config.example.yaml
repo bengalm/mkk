@@ -4,6 +4,9 @@
 server:
   host: "0.0.0.0"
   port: 8080
+  # Unlocks starting and stopping grids on the dashboard. At least 16 characters,
+  # e.g. from `openssl rand -hex 24`. Empty = read-only dashboard.
+  token: ""
 
 exchange:
   name: "okx"
@@ -26,17 +29,18 @@ strategy:
       long_short: true
       amount: 0.001
     grid:
-      pair: "BTC-USDT"
+      pair: "BTC-USDT"        # started with the program; "" = only start grids on the dashboard
       grid_levels: 15
       spacing_pct: 1.5        # %
-      quantity_per_grid: 0.001
+      quantity_per_grid: 0.001 # coins for spot, contracts for swaps
+      # margin_usdt: 100      # instead of quantity_per_grid: USDT to spread over the grid
       leverage: 3
       direction: "auto"       # auto, both, long, short
       auto_range: true        # false = use high_price / low_price
       max_drawdown_pct: 0.10  # fraction, 0.10 = 10%
       stop_anchor: true       # stop-loss only tightens while a position is open
       exchange_stop: true     # keep the stop-loss on OKX too (works while the bot is down)
-      max_runtime_hours: 168  # closes the grid AND its position when reached; 0 = no limit
+      max_runtime_hours: 168  # closes the grid AND its position when reached; 0 = no limit; also for dashboard grids
     dca:
       pair: "BTC-USDT"
       interval: "24h"

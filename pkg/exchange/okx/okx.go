@@ -47,6 +47,10 @@ type OKXExchange struct {
 	// Fill reconciliation
 	reconcileMu     sync.Mutex
 	lastReconcileTS int64 // unix seconds of last successful reconciliation
+
+	instMu sync.Mutex
+	insts  map[string]exchange.Instrument // live USDT-margined swaps
+	instAt time.Time
 }
 
 // New creates a new OKX exchange client.
@@ -280,6 +284,108 @@ func (o *OKXExchange) GetOrderBook(pair string, depth int) (*exchange.OrderBook,
 	ts, _ := strconv.ParseInt(b.TS, 10, 64)
 	ob.Timestamp = time.UnixMilli(ts)
 	return ob, nil
+}
+
+const instrumentTTL = 6 * time.Hour
+
+// GetInstrument returns the price and size rules of a pair.
+func (o *OKXExchange) GetInstrument(pair string) (exchange.Instrument, error) {
+	instID := convertPair(pair)
+	if strings.HasSuffix(instID, "-USDT-SWAP") {
+		all, err := o.Swaps()
+		if err != nil {
+			return exchange.Instrument{}, err
+		}
+		if inst, ok := all[instID]; ok {
+			return inst, nil
+		}
+		return exchange.Instrument{}, fmt.Errorf("instrument %s is not tradable", instID)
+	}
+	instType := "SPOT"
+	if strings.HasSuffix(instID, "-SWAP") {
+		instType = "SWAP"
+	} else if strings.Count(instID, "-") > 1 {
+		instType = "FUTURES"
+	}
+	found, err := o.fetchInstruments("instType=" + instType + "&instId=" + instID)
+	if err != nil {
+		return exchange.Instrument{}, err
+	}
+	if inst, ok := found[instID]; ok {
+		return inst, nil
+	}
+	return exchange.Instrument{}, fmt.Errorf("instrument %s is not tradable", instID)
+}
+
+// Swaps returns all live USDT-margined perpetual swaps by pair. The map is
+// shared: callers must not change it.
+func (o *OKXExchange) Swaps() (map[string]exchange.Instrument, error) {
+	o.instMu.Lock()
+	defer o.instMu.Unlock()
+	if o.insts != nil && time.Since(o.instAt) < instrumentTTL {
+		return o.insts, nil
+	}
+	all, err := o.fetchInstruments("instType=SWAP")
+	if err != nil {
+		if o.insts != nil {
+			return o.insts, nil // rules rarely change, stale beats none
+		}
+		return nil, err
+	}
+	for id := range all {
+		if !strings.HasSuffix(id, "-USDT-SWAP") {
+			delete(all, id)
+		}
+	}
+	o.insts, o.instAt = all, time.Now()
+	return all, nil
+}
+
+func (o *OKXExchange) fetchInstruments(query string) (map[string]exchange.Instrument, error) {
+	data, err := o.request("GET", "/api/v5/public/instruments?"+query, nil)
+	if err != nil {
+		return nil, fmt.Errorf("get instruments: %w", err)
+	}
+	var rows []struct {
+		InstID string `json:"instId"`
+		TickSz string `json:"tickSz"`
+		LotSz  string `json:"lotSz"`
+		MinSz  string `json:"minSz"`
+		CtVal  string `json:"ctVal"`
+		CtMult string `json:"ctMult"`
+		Lever  string `json:"lever"`
+		State  string `json:"state"`
+	}
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return nil, fmt.Errorf("parse instruments: %w", err)
+	}
+	out := make(map[string]exchange.Instrument, len(rows))
+	for _, r := range rows {
+		if r.State != "live" {
+			continue
+		}
+		inst := exchange.Instrument{
+			Pair: r.InstID, TickSize: parseFloat(r.TickSz), LotSize: parseFloat(r.LotSz),
+			MinSize: parseFloat(r.MinSz), CtVal: 1, MaxLeverage: parseInt(r.Lever),
+		}
+		if v := parseFloat(r.CtVal); v > 0 {
+			inst.CtVal = v
+			if m := parseFloat(r.CtMult); m > 0 {
+				inst.CtVal *= m
+			}
+		}
+		if inst.TickSize <= 0 || inst.LotSize <= 0 || inst.MinSize <= 0 {
+			continue
+		}
+		out[r.InstID] = inst
+	}
+	return out, nil
+}
+
+// Unsubscribe drops the ticker and candle feeds of a pair.
+func (o *OKXExchange) Unsubscribe(pair, timeframe string) {
+	o.wsPublic.unsubscribe("tickers", convertPair(pair))
+	o.wsBusiness.unsubscribe("candle"+normalizeBar(timeframe), convertPair(pair))
 }
 
 // GetBalance fetches account balances.

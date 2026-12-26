@@ -56,9 +56,8 @@ func (g *GridStrategy) refreshStops() {
 	if g.currentATR <= 0 {
 		return
 	}
-	round := func(v float64) float64 { return math.Round(v*100) / 100 }
-	low := round(g.lowPrice - g.currentATR*1.5)
-	high := round(g.highPrice + g.currentATR*1.5)
+	low := g.roundPrice(g.lowPrice - g.currentATR*1.5)
+	high := g.roundPrice(g.highPrice + g.currentATR*1.5)
 	if g.stopAnchor && g.netPos > 0 && g.stopLow > 0 {
 		low = math.Max(low, g.stopLow)
 	}
@@ -317,7 +316,6 @@ func (g *GridStrategy) closeOrders(last float64) []exchange.OrderRequest {
 	var side exchange.OrderSide
 	var levels []float64
 	step := 1 + g.spacingPct/100
-	round := func(v float64) float64 { return math.Round(v*100) / 100 }
 
 	switch {
 	case g.effectiveDir == DirLong && g.netPos > 0:
@@ -329,7 +327,7 @@ func (g *GridStrategy) closeOrders(last float64) []exchange.OrderRequest {
 			}
 		}
 		if len(levels) == 0 {
-			levels = []float64{round(floor * step)}
+			levels = []float64{g.roundPrice(floor * step)}
 		}
 	case g.effectiveDir == DirShort && g.netPos < 0:
 		side = exchange.Buy
@@ -343,7 +341,7 @@ func (g *GridStrategy) closeOrders(last float64) []exchange.OrderRequest {
 			}
 		}
 		if len(levels) == 0 {
-			levels = []float64{round(ceil / step)}
+			levels = []float64{g.roundPrice(ceil / step)}
 		}
 	default:
 		return nil
@@ -401,13 +399,13 @@ func (g *GridStrategy) SaveState() error {
 }
 
 func (g *GridStrategy) saveState() error {
-	if g.statePath == "" {
+	if g.statePath == "" || !g.stateReady {
 		return nil
 	}
 	g.gridMu.RLock()
 	orders := make(map[string]string, len(g.orders))
 	for k, v := range g.orders {
-		orders[fmt.Sprintf("%.2f", k)] = v
+		orders[g.px(k)] = v
 	}
 	g.gridMu.RUnlock()
 

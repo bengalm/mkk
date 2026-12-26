@@ -35,6 +35,9 @@ type RiskConfig struct {
 type ServerConfig struct {
 	Port int    `yaml:"port"`
 	Host string `yaml:"host"`
+	// Token unlocks starting and stopping grids on the dashboard. Without it
+	// the dashboard is read-only; with it every API call needs it.
+	Token string `yaml:"token"`
 }
 
 // ExchangeConfig holds exchange API credentials.
@@ -130,6 +133,9 @@ func Load(path string) (*Config, error) {
 
 // Validate checks required config fields.
 func (c *Config) Validate() error {
+	if n := len(c.Server.Token); n > 0 && n < 16 {
+		return fmt.Errorf("server.token must have at least 16 characters")
+	}
 	if c.Exchange.Name == "" {
 		return fmt.Errorf("exchange name is required")
 	}

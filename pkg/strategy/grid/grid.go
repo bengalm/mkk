@@ -156,6 +156,11 @@ type GridStrategy struct {
 	stopped       bool
 	closePending  bool // stopped, but the position could not be closed yet
 
+	// Trading rules of the pair, and the USDT put into it (0 = use quantityPerGrid)
+	inst       exchange.Instrument
+	marginUSDT float64
+	stateReady bool // the previous state was read, so it may be overwritten
+
 	// Net position, long positive
 	netPos     float64
 	entryPrice float64
@@ -193,6 +198,11 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	g.dynamicSizing = strategy.GetBoolParam(config, "dynamic_sizing", false)
 	g.dynamicMarginPct = strategy.GetFloatParam(config, "dynamic_margin_pct", 0.40)
 	g.leverage = strategy.GetIntParam(config, "leverage", 3)
+
+	g.marginUSDT = strategy.GetFloatParam(config, "margin_usdt", 0)
+	if err := g.loadInstrument(); err != nil {
+		return err
+	}
 
 	// Direction
 	dirStr := strings.ToLower(strategy.GetStringParam(config, "direction", "auto"))
@@ -280,14 +290,23 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 		return err
 	}
 	g.restoreState()
+	g.stateReady = true
 	if err := g.cancelLeftovers(); err != nil {
 		return err
 	}
 
-	// Dynamic position sizing based on available balance
-	if g.dynamicSizing {
+	if g.marginUSDT > 0 {
+		qty, err := g.sizeFromMargin()
+		if err != nil {
+			return err
+		}
+		g.quantityPerGrid = qty
+	} else if g.dynamicSizing { // based on available balance
 		g.quantityPerGrid = g.calcQuantityPerGrid()
 		log.Info().Float64("qty_per_grid", g.quantityPerGrid).Msg("Dynamic sizing enabled")
+	}
+	if g.quantityPerGrid < g.inst.MinSize {
+		return fmt.Errorf("quantity_per_grid %v is below the minimum order of %v for %s", g.quantityPerGrid, g.inst.MinSize, g.pair)
 	}
 
 	// Calculate ATR & range
@@ -320,7 +339,7 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 		Pair:      g.pair,
 		Direction: string(g.effectiveDir),
 		Trend:     string(g.currentTrend),
-		Reason:    fmt.Sprintf("Grid started: %s %s, levels=%d, spacing=%.1f%%, ATR=%.2f, SL=%.2f", g.effectiveDir, g.pair, g.gridLevels, g.spacingPct, g.currentATR, g.stopLossPrice),
+		Reason:    fmt.Sprintf("Grid started: %s %s, levels=%d, spacing=%.1f%%, ATR=%s, SL=%s", g.effectiveDir, g.pair, g.gridLevels, g.spacingPct, g.px(g.currentATR), g.px(g.stopLossPrice)),
 	})
 
 	log.Info().
@@ -641,11 +660,11 @@ func (g *GridStrategy) calculateRange() error {
 
 	if g.autoRange && g.currentATR > 0 {
 		halfRange := g.currentATR * g.atrMult
-		g.highPrice = math.Round((ticker.Last+halfRange)*100) / 100
-		g.lowPrice = math.Round((ticker.Last-halfRange)*100) / 100
+		g.highPrice = g.roundPrice(ticker.Last + halfRange)
+		g.lowPrice = g.roundPrice(ticker.Last - halfRange)
 	} else if g.highPrice == 0 || g.lowPrice == 0 {
-		g.highPrice = math.Round(ticker.Last*1.06*100) / 100
-		g.lowPrice = math.Round(ticker.Last*0.94*100) / 100
+		g.highPrice = g.roundPrice(ticker.Last * 1.06)
+		g.lowPrice = g.roundPrice(ticker.Last * 0.94)
 	}
 
 	g.lastBuildPrice = ticker.Last
@@ -667,7 +686,7 @@ func (g *GridStrategy) calculateGridPrices() {
 	lowPrices := make([]float64, 0)
 	price := center / ratio
 	for i := 0; i < g.gridLevels/2; i++ {
-		p := math.Round(price*100) / 100
+		p := g.roundPrice(price)
 		if p >= g.lowPrice {
 			lowPrices = append(lowPrices, p)
 		}
@@ -678,7 +697,7 @@ func (g *GridStrategy) calculateGridPrices() {
 	highPrices := make([]float64, 0)
 	price = center * ratio
 	for i := 0; i < g.gridLevels/2; i++ {
-		p := math.Round(price*100) / 100
+		p := g.roundPrice(price)
 		if p <= g.highPrice {
 			highPrices = append(highPrices, p)
 		}
@@ -686,7 +705,7 @@ func (g *GridStrategy) calculateGridPrices() {
 	}
 
 	// Also include center itself
-	centerRounded := math.Round(center*100) / 100
+	centerRounded := g.roundPrice(center)
 	g.gridPrices = append(g.gridPrices, lowPrices...)
 	g.gridPrices = append(g.gridPrices, centerRounded)
 	g.gridPrices = append(g.gridPrices, highPrices...)
@@ -806,12 +825,12 @@ func (g *GridStrategy) calcTrendScore() (*trendScore, error) {
 	if hist > 0 {
 		sc.MACD = 1
 		if len(reasons) < 8 {
-			reasons = append(reasons, fmt.Sprintf("MACD多头(%.2f)", hist))
+			reasons = append(reasons, fmt.Sprintf("MACD多头(%.5g)", hist))
 		}
 	} else if hist < 0 {
 		sc.MACD = -1
 		if len(reasons) < 8 {
-			reasons = append(reasons, fmt.Sprintf("MACD空头(%.2f)", hist))
+			reasons = append(reasons, fmt.Sprintf("MACD空头(%.5g)", hist))
 		}
 	}
 
@@ -819,10 +838,10 @@ func (g *GridStrategy) calcTrendScore() (*trendScore, error) {
 	stDir, stVal := calcSuperTrend(highs, lows, closes, 10, 3.0)
 	if stDir == 1 {
 		sc.SuperTrend = 1
-		reasons = append(reasons, fmt.Sprintf("SuperTrend多头(%.2f)", stVal))
+		reasons = append(reasons, fmt.Sprintf("SuperTrend多头(%.6g)", stVal))
 	} else {
 		sc.SuperTrend = -1
-		reasons = append(reasons, fmt.Sprintf("SuperTrend空头(%.2f)", stVal))
+		reasons = append(reasons, fmt.Sprintf("SuperTrend空头(%.6g)", stVal))
 	}
 
 	// ── 6. Volume trend ──
@@ -857,7 +876,7 @@ func (g *GridStrategy) calcTrendScore() (*trendScore, error) {
 		dirLabel = "short"
 	}
 
-	sc.Reason = fmt.Sprintf("程序判断: %s (得分%d/6, %s, EMA20=%.2f/50=%.2f/200=%.2f, RSI=%.0f, MACD=%.2f, ST=%.2f, 价格=%.2f)",
+	sc.Reason = fmt.Sprintf("程序判断: %s (得分%d/6, %s, EMA20=%.6g/50=%.6g/200=%.6g, RSI=%.0f, MACD=%.6g, ST=%.6g, 价格=%.6g)",
 		dirLabel, sc.Total, strings.Join(reasons, ", "),
 		ema20, ema50, ema200, rsi, hist, stVal, lastClose)
 
@@ -1080,6 +1099,9 @@ func (g *GridStrategy) OnTick(ticker exchange.Ticker) {
 	}
 
 	// ── Drawdown kill switch ──
+	if g.startEquity <= 0 { // balance was unavailable at start
+		g.startEquity = g.getEquityCached()
+	}
 	if g.maxDrawdownPct > 0 && g.startEquity > 0 {
 		equity := g.getEquityCached()
 		drawdown := (g.startEquity - equity) / g.startEquity
@@ -1144,7 +1166,7 @@ func (g *GridStrategy) OnCandle(candle exchange.Candle) {
 					g.notify("volatility_pause", GridNotification{
 						Type:   "volatility_pause",
 						Pair:   g.pair,
-						Reason: fmt.Sprintf("波动率飙升暂停 (ATR=%.2f, 均值=%.2f)", g.currentATR, g.avgATR),
+						Reason: fmt.Sprintf("波动率飙升暂停 (ATR=%s, 均值=%s)", g.px(g.currentATR), g.px(g.avgATR)),
 					})
 					g.pauseGrid()
 				}
@@ -1282,7 +1304,7 @@ func (g *GridStrategy) OnFill(trade exchange.Trade) {
 		Side:      side,
 		Amount:    amount,
 		PnL:       math.Round(g.profit*100) / 100,
-		Reason:    fmt.Sprintf("网格成交 %s %.4f @ %.2f | 本次净利: %.4f (PnL:%.4f Fee:%.4f) | 累计利润: %.2f | 第%d次", side, amount, filledPrice, netProfit, fillPnL, fillFee, g.profit, g.totalTrades),
+		Reason:    fmt.Sprintf("网格成交 %s %.4f @ %s | 本次净利: %.4f (PnL:%.4f Fee:%.4f) | 累计利润: %.2f | 第%d次", side, amount, g.px(filledPrice), netProfit, fillPnL, fillFee, g.profit, g.totalTrades),
 		Direction: string(g.effectiveDir),
 	})
 
@@ -1301,7 +1323,7 @@ func (g *GridStrategy) OnFill(trade exchange.Trade) {
 
 func (g *GridStrategy) findNextLevelUp(price float64) float64 {
 	ratio := 1 + g.spacingPct/100
-	next := math.Round(price*ratio*100) / 100
+	next := g.roundPrice(price * ratio)
 	if next > g.highPrice {
 		return 0
 	}
@@ -1310,7 +1332,7 @@ func (g *GridStrategy) findNextLevelUp(price float64) float64 {
 
 func (g *GridStrategy) findNextLevelDown(price float64) float64 {
 	ratio := 1 + g.spacingPct/100
-	prev := math.Round(price/ratio*100) / 100
+	prev := g.roundPrice(price / ratio)
 	if prev < g.lowPrice {
 		return 0
 	}
@@ -1570,19 +1592,15 @@ func (g *GridStrategy) calcQuantityPerGrid() float64 {
 	// Total position = availBal × marginPct × leverage
 	// Per grid = total / gridLevels / price
 	totalNotional := availBal * marginPct * float64(g.leverage)
-	qty := totalNotional / (float64(g.gridLevels) * price)
+	qty := totalNotional / (float64(g.gridLevels) * price * g.inst.CtVal)
 
 	// Apply safety cap: max 90% of available balance
-	maxQty := (availBal * 0.90 * float64(g.leverage)) / (float64(g.gridLevels) * price)
+	maxQty := (availBal * 0.90 * float64(g.leverage)) / (float64(g.gridLevels) * price * g.inst.CtVal)
 	if qty > maxQty {
 		qty = maxQty
 	}
 
-	// Round to OKX min precision (0.1 for SOL)
-	qty = math.Floor(qty*10) / 10
-	if qty < 0.1 {
-		qty = 0.1
-	}
+	qty = math.Max(g.floorQty(qty), g.inst.MinSize)
 
 	log.Info().
 		Float64("avail_bal", availBal).
@@ -1665,8 +1683,14 @@ func (g *GridStrategy) rebuildGrid(reason string) error {
 	g.refreshStops()
 	g.syncExchangeStop()
 
-	// Recalculate quantity per grid if dynamic sizing enabled
-	if g.dynamicSizing {
+	// Recalculate quantity per grid if it depends on the price
+	if g.marginUSDT > 0 {
+		if qty, err := g.sizeFromMargin(); err != nil {
+			log.Warn().Err(err).Msg("Resizing failed, keeping the previous quantity")
+		} else {
+			g.quantityPerGrid = qty
+		}
+	} else if g.dynamicSizing {
 		oldQty := g.quantityPerGrid
 		g.quantityPerGrid = g.calcQuantityPerGrid()
 		if g.quantityPerGrid != oldQty {
@@ -1681,7 +1705,7 @@ func (g *GridStrategy) rebuildGrid(reason string) error {
 		Type:      "grid_rebuild",
 		Pair:      g.pair,
 		Direction: string(g.effectiveDir),
-		Reason:    fmt.Sprintf("网格重建: %s | 方向=%s | 区间=%.2f-%.2f", reason, g.effectiveDir, g.lowPrice, g.highPrice),
+		Reason:    fmt.Sprintf("网格重建: %s | 方向=%s | 区间=%s-%s", reason, g.effectiveDir, g.px(g.lowPrice), g.px(g.highPrice)),
 	})
 
 	if err := g.placeGridOrders(); err != nil {
@@ -1776,7 +1800,7 @@ func (g *GridStrategy) Stats() map[string]interface{} {
 	if tickerErr == nil {
 		lastPrice = ticker.Last
 		if equity > 0 {
-			inventoryPct = (inventorySize * ticker.Last) / equity * 100
+			inventoryPct = (inventorySize * ticker.Last * g.inst.CtVal) / equity * 100
 		}
 	}
 
@@ -1786,11 +1810,16 @@ func (g *GridStrategy) Stats() map[string]interface{} {
 		"low":             g.lowPrice,
 		"stop_loss":       g.stopLossPrice,
 		"levels":          len(g.gridPrices),
+		"grid_prices":     append([]float64(nil), g.gridPrices...),
+		"price_decimals":  decimals(g.inst.TickSize),
+		"quantity":        g.quantityPerGrid,
+		"entry_price":     g.entryPrice,
+		"exchange_stop":   g.exStop != nil && g.exStop.price > 0,
 		"spacing_pct":     g.spacingPct,
 		"direction":       string(g.direction),
 		"effective_dir":   string(g.effectiveDir),
 		"trend":           string(g.currentTrend),
-		"atr":             math.Round(g.currentATR*100) / 100,
+		"atr":             g.roundPrice(g.currentATR),
 		"active_orders":   activeOrders,
 		"profit":          math.Round(g.profit*100) / 100,
 		"trades":          g.totalTrades,
@@ -1868,7 +1897,7 @@ func (g *GridStrategy) handleBreakout(price float64) {
 	if equity == 0 {
 		return
 	}
-	positionPct := (posSize * price) / equity
+	positionPct := (posSize * price * g.inst.CtVal) / equity
 
 	if positionPct < 0.30 {
 		// Low inventory — widen grid
@@ -1908,7 +1937,7 @@ func (g *GridStrategy) handleBreakoutWiden(price float64, above bool) {
 		Type:   "breakout_widen",
 		Pair:   g.pair,
 		Price:  price,
-		Reason: fmt.Sprintf("突破! 价格%.2f超出网格, 扩大范围至 %.2f-%.2f", price, g.lowPrice, g.highPrice),
+		Reason: fmt.Sprintf("突破! 价格%s超出网格, 扩大范围至 %s-%s", g.px(price), g.px(g.lowPrice), g.px(g.highPrice)),
 	})
 	_ = g.rebuildGrid("breakout_widen")
 }
@@ -1928,7 +1957,10 @@ func (g *GridStrategy) handleBreakoutHedge(price float64, above bool, positions 
 		if pos.Size == 0 {
 			continue
 		}
-		hedgeQty := pos.Size * 0.3
+		hedgeQty := g.floorQty(pos.Size * 0.3)
+		if hedgeQty < g.inst.MinSize {
+			continue
+		}
 		hedgeSide := exchange.Sell
 		if pos.Side == exchange.Sell { // short position → hedge with buy
 			hedgeSide = exchange.Buy
@@ -1947,7 +1979,7 @@ func (g *GridStrategy) handleBreakoutHedge(price float64, above bool, positions 
 				Type:   "breakout_hedge",
 				Pair:   g.pair,
 				Price:  price,
-				Reason: fmt.Sprintf("突破对冲: %s %.4f @ %.2f", hedgeSide, hedgeQty, price),
+				Reason: fmt.Sprintf("突破对冲: %s %.4f @ %s", hedgeSide, hedgeQty, g.px(price)),
 			})
 		}
 	}

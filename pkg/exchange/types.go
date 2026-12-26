@@ -189,3 +189,13 @@ type Exchange interface {
 	// Lifecycle
 	Close() error
 }
+
+// Instrument holds the trading rules of a pair.
+type Instrument struct {
+	Pair        string  `json:"pair"`
+	TickSize    float64 `json:"tick_size"`    // price step
+	LotSize     float64 `json:"lot_size"`     // amount step
+	MinSize     float64 `json:"min_size"`     // smallest order
+	CtVal       float64 `json:"ct_val"`       // coins per contract, 1 for spot
+	MaxLeverage int     `json:"max_leverage"` // 0 for spot
+}

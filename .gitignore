@@ -35,4 +35,6 @@ mkk.db
 /mkk
 mkk.db-shm
 mkk.db-wal
-ai_signal.json
+ai_signal*.json
+grid_state_*.json
+grids.json

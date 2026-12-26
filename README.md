@@ -10,6 +10,7 @@
 - **Paper Trading**: Simulated trading with realistic fills
 - **Live Trading**: Real-time signal execution with risk management
 - **Risk Management**: Position limits, daily loss caps, drawdown protection, R:R filtering
+- **Multi-Pair Grids**: Run grids on several pairs at once, started and stopped on the dashboard
 - **Web Dashboard**: Real-time P&L, positions, trade history
 - **Event-Driven**: Pub/sub event bus for decoupled architecture
 - **Data Persistence**: SQLite for trades, positions, candles, backtest results
@@ -67,6 +68,7 @@ pkg/
     rsi/          RSI crossover strategy
   backtest/       Backtesting engine with performance metrics
   paper/          Paper trading engine (simulated)
+  gridmgr/        Runs several grids and backs the dashboard controls
   notifier/       Telegram notifications
   trader/         Live trading engine with risk management
   repository/     SQLite persistence layer
@@ -109,7 +111,11 @@ func init() {
 | `GET /api/pnl` | Daily P&L summary |
 | `GET /api/balance` | Balance & equity |
 | `GET /api/strategies` | Available strategies |
-| `GET /api/strategy/stats` | Stats of the running strategy |
+| `GET /api/strategy/stats` | Stats of the running strategy (the first grid) |
+| `GET /api/grids` | All grids with their stats |
+| `GET /api/grids/candidates` | Pairs that can be started |
+| `POST /api/grids/start` | Start a grid (needs `server.token`) |
+| `POST /api/grids/stop` | Stop a grid (needs `server.token`) |
 | `GET /api/candles?pair=BTC-USDT&timeframe=1h` | Candle data |
 | `GET /` | Web dashboard |
 
@@ -125,6 +131,38 @@ The limits above apply to signal strategies (DCA, RSI). When the drawdown limit
 is hit, the engine closes all positions, including the grid's, and retries until
 that succeeds.
 
+### Several grids at once
+
+`./mkk trade grid` starts the grid from `config.yaml` and serves the dashboard,
+where more grids can be started and stopped while it runs.
+
+1. Set `server.token` in `config.yaml` (at least 16 characters, for example from
+   `openssl rand -hex 24`) and restart. Without it the dashboard is read-only.
+   With it, every API call needs `Authorization: Bearer <token>`.
+2. Open the dashboard, enter the token, choose a pair, direction, margin (USDT),
+   leverage, number of levels and spacing.
+
+- **Pairs**: the ten largest coins by market cap (CoinGecko, refreshed hourly)
+  that trade as USDT perpetual on OKX, without stablecoins. A built-in list is
+  used while the ranking is unavailable.
+- **Size**: margin × leverage is spread evenly over the levels, using the
+  contract size of the pair. All grids together may use at most 90% of equity.
+  The `config.yaml` grid counts only if it sets `margin_usdt`.
+- **Stopping**: either close the position at market, or keep it with only the
+  stop-loss on OKX. Stopping the `config.yaml` pair here also keeps it off after
+  a restart; start it again on the dashboard.
+- **Restart**: running grids resume (`grids.json`, next to the binary). A
+  dashboard grid that was stopped out stays off until you start it again.
+- **Drawdown** is measured on the whole account, so a large loss on one pair can
+  end all grids.
+- **AI signal**: `ai_signal.json` applies to the `config.yaml` pair only. Others
+  read `ai_signal_<PAIR>.json` next to the binary if it exists, and otherwise use
+  the built-in trend detection.
+
+> The dashboard speaks plain HTTP. Do not expose it to the internet: set
+> `server.host: "127.0.0.1"` and use an SSH tunnel
+> (`ssh -L 8080:127.0.0.1:8080 your-server`), or put HTTPS in front of it.
+
 ### Grid protection
 
 | What | Behaviour |
@@ -133,7 +171,8 @@ that succeeds.
 | Stop-loss on OKX | The same level is kept on the exchange as a market order that closes the whole position, so it works while the bot is down (`exchange_stop`). If it cannot be placed you are notified and it is retried every 30 s. |
 | Drawdown / run time | `max_drawdown_pct`, `max_runtime_hours`: cancel all orders and close the position. Run time counts from each start. |
 | Failed cancel or close | Retried every 30 s. |
-| Restart | Profit, trade count, drawdown baseline and stop levels are resumed from `grid_state.json` next to the binary. Not resumed after an emergency close or when older than 7 days. Orders left by a crash are cancelled; orders you placed by hand are kept. |
+| Precision | Prices and sizes follow the tick and lot size OKX publishes for the pair. |
+| Restart | Profit, trade count, drawdown baseline and stop levels are resumed from `grid_state.json` (`grid_state_<PAIR>.json` for other pairs) next to the binary. Not resumed after an emergency close or when older than 7 days. Orders left by a crash are cancelled; orders you placed by hand are kept. |
 
 A normal shutdown cancels the grid's orders but **keeps the position**, protected
 by the stop-loss on OKX. When upgrading from a version without this section, stop

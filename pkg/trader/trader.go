@@ -111,15 +111,33 @@ func (noopNotifier) NotifyRiskAlert(string) error                       { return
 // AddStrategy adds a strategy to the engine.
 func (e *Engine) AddStrategy(s strategy.Strategy, config map[string]interface{}) error {
 	if err := s.Init(config, e.exchange, e.bus); err != nil {
+		s.Stop() // it may already have placed orders or started loops
 		return fmt.Errorf("init strategy %s: %w", s.Name(), err)
 	}
 	e.manager.Add(s)
+
+	select {
+	case <-e.quit:
+		// The engine shut down meanwhile, so nothing would watch this strategy
+		e.RemoveStrategy(s)
+		return fmt.Errorf("trading engine is stopped")
+	default:
+	}
 
 	go e.consumeSignals(s)
 
 	log.Info().Str("strategy", s.Name()).Msg("Strategy added to trading engine")
 	return nil
 }
+
+// RemoveStrategy stops a strategy and takes it out of the engine.
+func (e *Engine) RemoveStrategy(s strategy.Strategy) {
+	s.Stop()
+	e.manager.Remove(s)
+}
+
+// IsRunning reports whether the engine is started and not stopped.
+func (e *Engine) IsRunning() bool { return e.isRunning() }
 
 // Start starts the trading engine.
 func (e *Engine) Start() error {

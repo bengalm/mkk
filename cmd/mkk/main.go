@@ -13,6 +13,7 @@ import (
 	_ "github.com/bengalm/mkk/pkg/strategy/rsi"
 
 	"github.com/bengalm/mkk/internal/web"
+	"github.com/bengalm/mkk/pkg/ai"
 	"github.com/bengalm/mkk/pkg/backtest"
 	"github.com/bengalm/mkk/pkg/config"
 	"github.com/bengalm/mkk/pkg/eventbus"
@@ -341,14 +342,22 @@ func tradeCmd() *cobra.Command {
 			}
 
 			if isGrid {
-				grids := gridmgr.New(gridmgr.Options{
-					Exchange: ex,
-					Engine:   engine,
-					Config:   stratConfig,
-					Dir:      stateDir(),
-					Testnet:  cfg.Exchange.Testnet,
-					OnFill:   saveTrade,
-				})
+				opt := gridmgr.Options{
+					Exchange:  ex,
+					Engine:    engine,
+					Config:    stratConfig,
+					Dir:       stateDir(),
+					Testnet:   cfg.Exchange.Testnet,
+					OnFill:    saveTrade,
+					AIMinutes: cfg.AI.IntervalMinutes,
+				}
+				if cfg.AI.Enabled() {
+					opt.Analyst = ai.New(ai.Config{
+						BaseURL: cfg.AI.BaseURL, APIKey: cfg.AI.APIKey,
+						Model: cfg.AI.Model, ReasoningEffort: cfg.AI.ReasoningEffort,
+					})
+				}
+				grids := gridmgr.New(opt)
 				quit := make(chan struct{})
 				go recordEquity(ex, repo, cfg.Exchange.Testnet, quit)
 				startWebServer(cfg, repo, engine, nil, nil, grids)

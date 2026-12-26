@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 
 	"gopkg.in/yaml.v3"
@@ -17,6 +18,37 @@ type Config struct {
 	Paper    bool           `yaml:"paper"`
 	Risk     RiskConfig     `yaml:"risk"`
 	Notifier NotifierConfig `yaml:"notifier"`
+	AI       AIConfig       `yaml:"ai"`
+}
+
+// AIConfig selects the model that judges the trend of grids with direction
+// auto. Any service with the OpenAI chat completions protocol works.
+type AIConfig struct {
+	BaseURL         string `yaml:"base_url"`
+	APIKey          string `yaml:"api_key"` // empty = AI off
+	Model           string `yaml:"model"`
+	ReasoningEffort string `yaml:"reasoning_effort"`
+	IntervalMinutes int    `yaml:"interval_minutes"`
+}
+
+// Enabled reports whether a key is set.
+func (a AIConfig) Enabled() bool { return a.APIKey != "" }
+
+func (a AIConfig) validate() error {
+	if !a.Enabled() {
+		return nil
+	}
+	u, err := url.Parse(a.BaseURL)
+	if err != nil || u.Host == "" || u.Scheme != "https" && u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost" {
+		return fmt.Errorf("ai.base_url must be an https address")
+	}
+	if a.Model == "" {
+		return fmt.Errorf("ai.model is required")
+	}
+	if n := a.IntervalMinutes; n != 0 && (n < 15 || n > 720) {
+		return fmt.Errorf("ai.interval_minutes must be between 15 and 720")
+	}
+	return nil
 }
 
 // RiskConfig holds risk management parameters for live trading.
@@ -135,6 +167,9 @@ func Load(path string) (*Config, error) {
 func (c *Config) Validate() error {
 	if n := len(c.Server.Token); n > 0 && n < 16 {
 		return fmt.Errorf("server.token must have at least 16 characters")
+	}
+	if err := c.AI.validate(); err != nil {
+		return err
 	}
 	if c.Exchange.Name == "" {
 		return fmt.Errorf("exchange name is required")

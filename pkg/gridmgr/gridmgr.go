@@ -3,6 +3,7 @@
 package gridmgr
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +83,10 @@ type Options struct {
 	Dir      string                 // where state files are kept
 	Testnet  bool
 	OnFill   func(exchange.Trade) // called once per fill, on any pair
+
+	// Analyst, if set, replaces the signal files for grids with direction auto.
+	Analyst   Analyst
+	AIMinutes int // interval until one is chosen on the dashboard; 0 = default
 }
 
 // slot is one pair on the dashboard, running or not.
@@ -119,12 +124,19 @@ type Manager struct {
 
 	market market
 	charts charts
+
+	savedAI *int // interval chosen on the dashboard, guarded by mu
+
+	aiMu      sync.Mutex // guards the fields below; may be taken while holding mu, never the other way round
+	aiMinutes int
+	advice    map[string]*advice
 }
 
 // savedState is the content of grids.json.
 type savedState struct {
 	Grids     []savedGrid `json:"grids"`
 	ConfigOff string      `json:"config_off,omitempty"`
+	AIMinutes *int        `json:"ai_interval_min,omitempty"`
 }
 
 type savedGrid struct {
@@ -134,7 +146,12 @@ type savedGrid struct {
 
 // New creates a Manager. Nothing trades until Run.
 func New(opt Options) *Manager {
+	if opt.AIMinutes == 0 {
+		opt.AIMinutes = defaultAIMinutes
+	}
 	return &Manager{
+		aiMinutes:  opt.AIMinutes,
+		advice:     make(map[string]*advice),
 		opt:        opt,
 		configPair: strategy.GetStringParam(opt.Config, "pair", ""),
 		timeframe:  strategy.GetStringParam(opt.Config, "timeframe", "1h"),
@@ -156,6 +173,11 @@ func (m *Manager) Run(quit <-chan struct{}) error {
 		return fmt.Errorf("subscribe to fills: %w", err)
 	}
 	m.startPending()
+	if m.opt.Analyst != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { <-quit; cancel() }()
+		go m.advise(ctx)
+	}
 	go func() {
 		t := time.NewTicker(retryInterval)
 		defer t.Stop()
@@ -185,6 +207,12 @@ func (m *Manager) load() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.configOff = st.ConfigOff
+	if st.AIMinutes != nil && checkAIMinutes(*st.AIMinutes) == nil {
+		m.savedAI = st.AIMinutes
+		m.aiMu.Lock()
+		m.aiMinutes = *st.AIMinutes
+		m.aiMu.Unlock()
+	}
 	for _, g := range st.Grids {
 		if g.MaxLossPct == 0 { // saved by an older version
 			g.MaxLossPct = m.configSettings().MaxLossPct
@@ -199,7 +227,7 @@ func (m *Manager) load() error {
 
 // save writes grids.json. Callers hold mu.
 func (m *Manager) save() {
-	st := savedState{Grids: []savedGrid{}, ConfigOff: m.configOff}
+	st := savedState{Grids: []savedGrid{}, ConfigOff: m.configOff, AIMinutes: m.savedAI}
 	for _, s := range m.slots {
 		if !s.fromConfig {
 			st.Grids = append(st.Grids, savedGrid{Settings: s.set, Halted: s.halted})
@@ -251,6 +279,9 @@ func (m *Manager) strategyConfig(set Settings, fromConfig bool) map[string]inter
 		c["state_path"] = m.path("grid_state_" + set.Pair + ".json")
 	} else if _, ok := c["state_path"]; !ok {
 		c["state_path"] = m.path("grid_state.json")
+	}
+	if m.opt.Analyst != nil {
+		c["ai_signal_path"] = m.signalPath(set.Pair)
 	}
 	if !fromConfig {
 		c["pair"] = set.Pair

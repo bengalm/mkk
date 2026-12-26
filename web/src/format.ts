@@ -2,6 +2,8 @@ import type { Stats, Status } from './api'
 
 export const DIRECTION: Record<string, string> = { auto: '自动判断', both: '双向', long: '做多', short: '做空' }
 
+export const TREND: Record<string, string> = { long: '看多', short: '看空', neutral: '震荡' }
+
 export const STATUS: Record<Status, { text: string; tone: string }> = {
   running: { text: '运行中', tone: 'text-cyan-300 bg-cyan-400/10 border-cyan-400/30' },
   paused: { text: '波动暂停', tone: 'text-amber-300 bg-amber-400/10 border-amber-400/30' },

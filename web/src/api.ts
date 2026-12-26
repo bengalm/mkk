@@ -26,6 +26,12 @@ export interface Plan {
   max_position: number; excess: number; loss: number; new_limit: number; loss_too_high: boolean; warning?: string
 }
 
+export interface Advice {
+  pair: string; fresh: boolean; next: string | null; busy: boolean; error?: string
+  signal: { direction: string; confidence: number; reason: string; timestamp: string } | null
+}
+export interface AIState { configured: boolean; model?: string; interval_min: number; pairs: Advice[] }
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message) }
 }

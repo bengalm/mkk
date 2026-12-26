@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { token, usePoll, type Day, type Grid, type Grids, type Trade } from './api'
+import { AICard } from './AICard'
+import { token, usePoll, type AIState, type Day, type Grid, type Grids, type Trade } from './api'
 import { DailyCard, EquityCard, PriceCard } from './charts'
 import { CreateDialog, EditDialog, StopDialog } from './dialogs'
-import { clock, coin, money, price, runtime, signed, stamp, tone, DIRECTION } from './format'
+import { clock, coin, money, price, runtime, signed, stamp, tone, DIRECTION, TREND } from './format'
 import { GridTable, type Action } from './GridTable'
 import { Card, Empty, ErrorText, Field } from './ui'
 
@@ -49,7 +50,7 @@ function Details({ grid }: { grid?: Grid }) {
     ['重建次数', s.rebuilds],
     ['运行时间', runtime(s.runtime_hours)],
   ]
-  if (s.ai_signal) rows.push(['AI 信号', `${DIRECTION[s.ai_direction] ?? s.ai_direction} ${Math.round(s.ai_confidence * 100)}%`])
+  if (s.ai_signal) rows.push(['AI 信号', `${TREND[s.ai_direction] ?? s.ai_direction} ${Math.round(s.ai_confidence * 100)}%`])
   return (
     <Card title={`${coin(grid.pair)} 网格详情`}>
       <dl className="divide-edge/70 divide-y text-[13px] tabular-nums">
@@ -93,6 +94,7 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
   const ready = !!live.data
   const days = usePoll<Day[] | null>(ready ? '/api/pnl' : null, 30_000)
   const trades = usePoll<Trade[] | null>(ready ? '/api/trades' : null, 10_000)
+  const ai = usePoll<AIState>(live.data?.available ? '/api/ai' : null, 5000)
   const [picked, setPicked] = useState<string>()
   const [dialog, setDialog] = useState<Action | 'create'>()
   const [toast, setToast] = useState<{ text: string; warning: boolean }>()
@@ -148,6 +150,8 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
 
       <GridTable grids={grids} available={d?.available ?? true} control={!!d?.control} busy={!!dialog} selected={selected?.pair}
         onSelect={setPicked} onAction={setDialog} onCreate={() => setDialog('create')} />
+
+      <AICard ai={ai.data} control={!!d?.control} refresh={ai.refresh} />
 
       <div className="grid gap-4 xl:grid-cols-3">
         <PriceCard grid={selected} />

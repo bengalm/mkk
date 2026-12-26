@@ -68,6 +68,7 @@ pkg/
     rsi/          RSI crossover strategy
   backtest/       Backtesting engine with performance metrics
   paper/          Paper trading engine (simulated)
+  ai/             Asks a language model for the trend
   gridmgr/        Runs several grids and backs the dashboard controls
   notifier/       Telegram notifications
   trader/         Live trading engine with risk management
@@ -129,6 +130,9 @@ func init() {
 | `GET /api/grids/candles?pair=BTC-USDT-SWAP&timeframe=15m` | Recent candles of a grid's pair (5m, 15m, 1H, 4H, 1D) |
 | `GET /api/equity?hours=24` | Account equity history |
 | `GET /api/grids/candidates` | Pairs that can be started |
+| `GET /api/ai` | AI trend: interval, last answers, errors |
+| `POST /api/ai/interval` | Change the interval, `{"minutes": 60}`, 0 = off (needs `server.token`) |
+| `POST /api/ai/run` | Ask now (needs `server.token`) |
 | `POST /api/grids/start` | Start a grid (needs `server.token`) |
 | `POST /api/grids/update` | Preview or change amount and loss limit (needs `server.token`) |
 | `POST /api/grids/stop` | Stop a grid (needs `server.token`) |
@@ -197,7 +201,8 @@ Changing the grid from `config.yaml` this way moves it to `grids.json`: later ed
 to its section in `config.yaml` no longer apply to that pair until you remove its
 entry from `grids.json`.
 
-- **AI signal**: `ai_signal.json` applies to the `config.yaml` pair only. Others
+- **AI trend**: see [AI trend](#ai-trend).
+- **AI signal files** (without `ai.api_key`): `ai_signal.json` applies to the `config.yaml` pair only. Others
   read `ai_signal_<PAIR>.json` next to the binary if it exists, and otherwise use
   the built-in trend detection.
 
@@ -208,6 +213,43 @@ entry from `grids.json`.
 > The dashboard speaks plain HTTP. Do not expose it to the internet: set
 > `server.host: "127.0.0.1"` and use an SSH tunnel
 > (`ssh -L 8080:127.0.0.1:8080 your-server`), or put HTTPS in front of it.
+
+### AI trend
+
+A language model can judge the trend of every grid with direction `auto`. Add this
+to `config.yaml` and restart:
+
+```yaml
+ai:
+  base_url: "https://open.bigmodel.cn/api/coding/paas/v4"
+  api_key: "YOUR_KEY"       # empty = off
+  model: "glm-5.4"
+  reasoning_effort: "high"  # low, high, max; "" = the provider's default
+  interval_minutes: 60      # 15 to 720
+```
+
+| Zhipu endpoint | Key | Terms |
+|---|---|---|
+| `https://open.bigmodel.cn/api/coding/paas/v4` | GLM Coding Plan | For the coding tools Zhipu lists only. Its FAQ sends bots and self-built apps to the standard API; breaking the terms can get the account limited, frozen or banned |
+| `https://open.bigmodel.cn/api/paas/v4` | Standard API | Billed per use, allowed for your own programs |
+
+The two keys are not interchangeable. Any other service with the OpenAI chat
+completions protocol works too.
+
+- **Dashboard**: the "AI 趋势" panel shows direction, confidence, reason, next
+  request and errors per pair. It changes the interval (15 minutes to 12 hours, or
+  off) and can ask at once. The chosen interval is kept in `grids.json` and then
+  wins over `interval_minutes`.
+- **Data sent**: public daily, 4-hour and 1-hour candles with EMA, RSI and ATR, and
+  the previous answer. No balance, position or orders.
+- **Effect**: `long` or `short` with a confidence of at least 0.6 sets the direction;
+  anything else means a two-way grid. A change between long and short closes the
+  opposite position at market, so short intervals can cost more.
+- **Failures**: retried after 5 minutes while the grid keeps running. A signal is
+  valid for two intervals plus 10 minutes; after that the built-in trend detection
+  decides. Answers that are not valid are discarded.
+- **Restart**: the last signal is kept in `ai_signal_direct_<PAIR>.json` and reused
+  while it is valid. With a key set, the older `ai_signal.json` files are not read.
 
 ### Grid protection
 

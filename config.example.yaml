@@ -57,6 +57,19 @@ risk:
   default_leverage: 5
   min_risk_reward: 2.0
 
+# Lets a model judge the trend of grids with direction "auto". It gets public
+# candles and indicators only, nothing about the account. The dashboard can change
+# the interval. Without a key the grids read ai_signal files as before.
+ai:
+  # GLM Coding Plan. Zhipu's terms allow it in listed coding tools only and send
+  # bots to the standard API: https://open.bigmodel.cn/api/paas/v4 (own key,
+  # billed per use). Breaking them can get the account restricted.
+  base_url: "https://open.bigmodel.cn/api/coding/paas/v4"
+  api_key: ""
+  model: "glm-5.4"
+  reasoning_effort: "high"  # low, high, max; "" = the provider's default
+  interval_minutes: 60      # 15 to 720
+
 logging:
   level: "info"      # debug, info, warn, error
   format: "console"  # console, json

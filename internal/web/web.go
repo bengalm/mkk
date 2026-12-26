@@ -88,6 +88,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/grids/candles", s.handleGridCandles)
 	s.mux.HandleFunc("GET /api/equity", s.handleEquity)
 	s.mux.HandleFunc("GET /api/grids/candidates", s.handleCandidates)
+	s.mux.HandleFunc("GET /api/ai", s.handleAI)
+	s.mux.HandleFunc("POST /api/ai/interval", s.control(s.handleAIInterval))
+	s.mux.HandleFunc("POST /api/ai/run", s.control(s.handleAIRun))
 	s.mux.HandleFunc("POST /api/grids/start", s.control(s.handleGridStart))
 	s.mux.HandleFunc("POST /api/grids/update", s.control(s.handleGridUpdate))
 	s.mux.HandleFunc("POST /api/grids/stop", s.control(s.handleGridStop))
@@ -188,6 +191,37 @@ func (s *Server) handleGridStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.grids.Stop(req.Pair, *req.ClosePosition); err != nil {
+		s.errorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.jsonResponse(w, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAI(w http.ResponseWriter, r *http.Request) {
+	if s.grids == nil {
+		s.jsonResponse(w, gridmgr.AIView{Pairs: []gridmgr.AdviceView{}})
+		return
+	}
+	s.jsonResponse(w, s.grids.AI())
+}
+
+func (s *Server) handleAIInterval(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Minutes *int `json:"minutes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Minutes == nil {
+		s.errorResponse(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := s.grids.SetAIInterval(*req.Minutes); err != nil {
+		s.errorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.jsonResponse(w, s.grids.AI())
+}
+
+func (s *Server) handleAIRun(w http.ResponseWriter, r *http.Request) {
+	if err := s.grids.AskNow(); err != nil {
 		s.errorResponse(w, http.StatusBadRequest, err.Error())
 		return
 	}

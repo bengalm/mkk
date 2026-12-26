@@ -47,6 +47,26 @@ type AISignal struct {
 	Timestamp   string  `json:"timestamp"`    // ISO 8601
 	PriceTarget float64 `json:"price_target"` // optional price target
 	StopHint    float64 `json:"stop_hint"`    // optional stop-loss hint
+	Expires     string  `json:"expires,omitempty"` // ISO 8601; by default 2 hours after Timestamp
+}
+
+// Fresh reports whether the signal still decides the direction. After that the
+// built-in trend detection does.
+func (s AISignal) Fresh() bool {
+	if exp, err := time.Parse(time.RFC3339, s.Expires); err == nil {
+		return time.Now().Before(exp)
+	}
+	ts, err := time.Parse(time.RFC3339, s.Timestamp)
+	return err == nil && time.Since(ts) < 2*time.Hour
+}
+
+// ReloadSignal applies a signal file that has just been written.
+func (g *GridStrategy) ReloadSignal() {
+	g.opMu.Lock()
+	defer g.opMu.Unlock()
+	if g.autoTrend && g.running() {
+		g.reloadAISignalIfChanged()
+	}
 }
 
 // GridNotification is sent via EventBus for important events.
@@ -430,7 +450,7 @@ func (g *GridStrategy) loadAISignal() error {
 
 	// Validate timestamp (must be within 12 hours)
 	ts, err := time.Parse(time.RFC3339, sig.Timestamp)
-	if err == nil && time.Since(ts) > 12*time.Hour {
+	if sig.Expires != "" && !sig.Fresh() || sig.Expires == "" && err == nil && time.Since(ts) > 12*time.Hour {
 		return fmt.Errorf("AI signal too old: %s", sig.Timestamp)
 	}
 
@@ -1209,16 +1229,9 @@ func (g *GridStrategy) OnCandle(candle exchange.Candle) {
 			aiSignal := g.lastAISignal
 			g.aiMu.RUnlock()
 
-			useAI := false
-			if aiSignal != nil {
-				ts, err := time.Parse(time.RFC3339, aiSignal.Timestamp)
-				if err == nil && time.Since(ts) < 2*time.Hour {
-					useAI = true
-				}
-			}
-
+			useAI := aiSignal != nil && aiSignal.Fresh()
 			if !useAI {
-				// AI signal absent or stale (>2h) → programmatic multi-indicator check
+				// AI signal absent or stale → programmatic multi-indicator check
 				_ = g.detectTrend()
 			}
 		}
@@ -1781,7 +1794,7 @@ func (g *GridStrategy) stop() {
 
 func (g *GridStrategy) Stats() map[string]interface{} {
 	g.aiMu.RLock()
-	hasAI := g.lastAISignal != nil
+	hasAI := g.autoTrend && g.lastAISignal != nil && g.lastAISignal.Fresh()
 	aiDir := ""
 	aiConf := 0.0
 	if hasAI {

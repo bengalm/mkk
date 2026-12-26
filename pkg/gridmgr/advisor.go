@@ -26,9 +26,12 @@ const (
 	aiPause = 30 * time.Second // between requests asked for by hand
 )
 
+var errAIOff = errors.New("还没有配置 AI：请在 config.yaml 填写 ai 部分后重启")
+
 // Analyst judges the trend from market data.
 type Analyst interface {
 	Analyze(ctx context.Context, prompt string) (ai.Trend, error)
+	Suggest(ctx context.Context, prompt string) (ai.Suggestion, error)
 	Model() string
 }
 
@@ -159,7 +162,9 @@ func (m *Manager) ask(ctx context.Context, pair string, a *advice) (*grid.AISign
 	if err != nil {
 		return nil, err
 	}
+	m.askMu.Lock()
 	trend, err := m.opt.Analyst.Analyze(ctx, prompt)
+	m.askMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +267,7 @@ func (m *Manager) AI() AIView {
 // SetAIInterval changes how often the trend is requested; 0 turns it off.
 func (m *Manager) SetAIInterval(minutes int) error {
 	if m.opt.Analyst == nil {
-		return errors.New("还没有配置 AI：请在 config.yaml 填写 ai 部分后重启")
+		return errAIOff
 	}
 	if err := checkAIMinutes(minutes); err != nil {
 		return err
@@ -292,7 +297,7 @@ func checkAIMinutes(minutes int) error {
 // AskNow requests the trend of all grids without waiting for the interval.
 func (m *Manager) AskNow() error {
 	if m.opt.Analyst == nil {
-		return errors.New("还没有配置 AI：请在 config.yaml 填写 ai 部分后重启")
+		return errAIOff
 	}
 	grids := m.autoGrids()
 	if len(grids) == 0 {

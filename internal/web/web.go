@@ -91,6 +91,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/ai", s.handleAI)
 	s.mux.HandleFunc("POST /api/ai/interval", s.control(s.handleAIInterval))
 	s.mux.HandleFunc("POST /api/ai/run", s.control(s.handleAIRun))
+	s.mux.HandleFunc("GET /api/screen", s.handleScreen)
+	s.mux.HandleFunc("POST /api/screen", s.control(s.handleScreenRun))
+	s.mux.HandleFunc("POST /api/grids/recommend", s.control(s.handleRecommend))
 	s.mux.HandleFunc("POST /api/grids/start", s.control(s.handleGridStart))
 	s.mux.HandleFunc("POST /api/grids/update", s.control(s.handleGridUpdate))
 	s.mux.HandleFunc("POST /api/grids/stop", s.control(s.handleGridStop))
@@ -195,6 +198,40 @@ func (s *Server) handleGridStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.jsonResponse(w, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleScreen(w http.ResponseWriter, r *http.Request) {
+	if s.grids == nil {
+		s.errorResponse(w, http.StatusServiceUnavailable, "当前没有运行 mkk trade grid")
+		return
+	}
+	s.jsonResponse(w, s.grids.Screening())
+}
+
+func (s *Server) handleScreenRun(w http.ResponseWriter, r *http.Request) {
+	view, err := s.grids.Screen()
+	if err != nil {
+		s.errorResponse(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.jsonResponse(w, view)
+}
+
+func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Pair string `json:"pair"`
+		AI   bool   `json:"ai"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Pair == "" {
+		s.errorResponse(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	rec, err := s.grids.Recommend(r.Context(), req.Pair, req.AI)
+	if err != nil {
+		s.errorResponse(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.jsonResponse(w, rec)
 }
 
 func (s *Server) handleAI(w http.ResponseWriter, r *http.Request) {

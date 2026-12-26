@@ -86,6 +86,7 @@ type Options struct {
 
 	// Analyst, if set, replaces the signal files for grids with direction auto.
 	Analyst   Analyst
+	Hub       Hub // optional, for screening
 	AIMinutes int // interval until one is chosen on the dashboard; 0 = default
 }
 
@@ -124,6 +125,9 @@ type Manager struct {
 
 	market market
 	charts charts
+
+	screen screening
+	askMu  sync.Mutex // held during a request to the model
 
 	savedAI *int // interval chosen on the dashboard, guarded by mu
 

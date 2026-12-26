@@ -14,10 +14,12 @@ import (
 )
 
 type fakeAnalyst struct {
-	mu      sync.Mutex
-	trend   ai.Trend
-	err     error
-	prompts []string
+	mu    sync.Mutex
+	trend ai.Trend
+
+	suggestion ai.Suggestion
+	err        error
+	prompts    []string
 }
 
 func (f *fakeAnalyst) Model() string { return "fake" }
@@ -26,6 +28,12 @@ func (f *fakeAnalyst) Analyze(_ context.Context, p string) (ai.Trend, error) {
 	defer f.mu.Unlock()
 	f.prompts = append(f.prompts, p)
 	return f.trend, f.err
+}
+func (f *fakeAnalyst) Suggest(_ context.Context, p string) (ai.Suggestion, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prompts = append(f.prompts, p)
+	return f.suggestion, f.err
 }
 func (f *fakeAnalyst) set(dir string, err error) {
 	f.mu.Lock()

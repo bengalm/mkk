@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { AICard } from './AICard'
-import { token, usePoll, type AIState, type Day, type Grid, type Grids, type Trade } from './api'
+import { ScreenCard } from './ScreenCard'
+import { token, usePoll, type AIState, type Day, type Grid, type Grids, type Params, type Trade } from './api'
 import { DailyCard, EquityCard, PriceCard } from './charts'
 import { CreateDialog, EditDialog, StopDialog } from './dialogs'
 import { clock, coin, money, price, runtime, signed, stamp, tone, DIRECTION, TREND } from './format'
@@ -96,7 +97,7 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
   const trades = usePoll<Trade[] | null>(ready ? '/api/trades' : null, 10_000)
   const ai = usePoll<AIState>(live.data?.available ? '/api/ai' : null, 5000)
   const [picked, setPicked] = useState<string>()
-  const [dialog, setDialog] = useState<Action | 'create'>()
+  const [dialog, setDialog] = useState<Action | { kind: 'create'; pair?: string; params?: Params }>()
   const [toast, setToast] = useState<{ text: string; warning: boolean }>()
   useEffect(() => {
     if (!toast || toast.warning) return
@@ -149,8 +150,9 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
       </div>
 
       <GridTable grids={grids} available={d?.available ?? true} control={!!d?.control} busy={!!dialog} selected={selected?.pair}
-        onSelect={setPicked} onAction={setDialog} onCreate={() => setDialog('create')} />
+        onSelect={setPicked} onAction={setDialog} onCreate={() => setDialog({ kind: 'create' })} />
 
+      {d?.available && <ScreenCard control={d.control} aiOn={!!ai.data?.configured} onUse={(pair, params) => setDialog({ kind: 'create', pair, params })} />}
       <AICard ai={ai.data} control={!!d?.control} refresh={ai.refresh} />
 
       <div className="grid gap-4 xl:grid-cols-3">
@@ -161,8 +163,8 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
       </div>
       <Trades trades={trades.data} grids={grids} />
 
-      {dialog === 'create' && <CreateDialog testnet={!!d?.testnet} onClose={close} onDone={done} />}
-      {dialog && dialog !== 'create' && (dialog.kind === 'edit'
+      {dialog?.kind === 'create' && <CreateDialog testnet={!!d?.testnet} aiOn={!!ai.data?.configured} preset={dialog.pair ? { pair: dialog.pair, params: dialog.params } : undefined} onClose={close} onDone={done} />}
+      {dialog && dialog.kind !== 'create' && (dialog.kind === 'edit'
         ? <EditDialog grid={dialog.grid} onClose={close} onDone={done} />
         : <StopDialog action={dialog} onClose={close} onDone={done} />)}
     </div>

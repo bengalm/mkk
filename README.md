@@ -10,6 +10,7 @@
 - **Paper Trading**: Simulated trading with realistic fills
 - **Live Trading**: Real-time signal execution with risk management
 - **Risk Management**: Position limits, daily loss caps, drawdown protection, R:R filtering
+- **Pair Screening**: Scores the ten largest coins for grids and suggests parameters
 - **Multi-Pair Grids**: Run grids on several pairs at once, started and stopped on the dashboard
 - **Web Dashboard**: Grid controls, candles with grid levels, equity curve, daily P&L, recent fills
 - **Event-Driven**: Pub/sub event bus for decoupled architecture
@@ -69,6 +70,8 @@ pkg/
   backtest/       Backtesting engine with performance metrics
   paper/          Paper trading engine (simulated)
   ai/             Asks a language model for the trend
+  screen/         Scores pairs and suggests grid parameters
+  datahub/        Client for the datahub server
   gridmgr/        Runs several grids and backs the dashboard controls
   notifier/       Telegram notifications
   trader/         Live trading engine with risk management
@@ -133,6 +136,9 @@ func init() {
 | `GET /api/ai` | AI trend: interval, last answers, errors |
 | `POST /api/ai/interval` | Change the interval, `{"minutes": 60}`, 0 = off (needs `server.token`) |
 | `POST /api/ai/run` | Ask now (needs `server.token`) |
+| `GET /api/screen` | Last scoring of the candidates |
+| `POST /api/screen` | Score them now (needs `server.token`) |
+| `POST /api/grids/recommend` | Suggested parameters, `{"pair": "SOL-USDT-SWAP", "ai": false}` (needs `server.token`) |
 | `POST /api/grids/start` | Start a grid (needs `server.token`) |
 | `POST /api/grids/update` | Preview or change amount and loss limit (needs `server.token`) |
 | `POST /api/grids/stop` | Stop a grid (needs `server.token`) |
@@ -213,6 +219,45 @@ entry from `grids.json`.
 > The dashboard speaks plain HTTP. Do not expose it to the internet: set
 > `server.host: "127.0.0.1"` and use an SSH tunnel
 > (`ssh -L 8080:127.0.0.1:8080 your-server`), or put HTTPS in front of it.
+
+### Choosing pairs and parameters
+
+"选币评分" on the dashboard scores the ten candidates when you press the button; it
+never runs or trades by itself. Points out of 100:
+
+| Points | What | Better |
+|---|---|---|
+| 40 | Move of the last 3 and 7 days against a random walk | No one-way move |
+| 25 | Times per day the price crossed a level and came back, last 7 days | More |
+| 15 | Average daily range | 2.5% to 7% |
+| 10 | Funding rate | Near 0 |
+| 10 | Spread and 24-hour volume | Tight and busy |
+
+70 and more is "适合", 50 and more "一般". A clear one-way market gets 45 at most.
+The score describes recent prices and does not predict: a high score can still lose.
+
+**datahub** (optional): with a [datahub](https://github.com/bengalm/datahub) server
+the score also uses estimated liquidation zones (minus 10 if they pile up on one side
+within the grid's reach), the long/short ratio and jumps in open interest (minus 5
+each). Without it, or while it is down, OKX data alone is used.
+
+```yaml
+datahub:
+  url: "http://127.0.0.1:8070"
+  token: "..."   # content of /root/datahub/state/api_token
+```
+
+The token travels unencrypted over plain HTTP: run both on one server or use a tunnel.
+
+**Recommended parameters**: a row's "用此参数新建", or "按行情推荐" in the new grid
+form, fills in direction, spacing, levels, leverage and loss limit. You choose the
+amount and confirm.
+
+- Spacing: about one hour's movement, 0.3% to 3%. Levels: as many as fit the grid's
+  range. Leverage: at most 3, less if a stop-out would cost over 12% of the margin.
+- "AI 推荐" (needs the `ai` section) lets the model adjust them. Its spacing and
+  levels are kept within half and double the calculated ones, its leverage at or
+  below them. Without datahub it sees prices, volume and funding only.
 
 ### AI trend
 

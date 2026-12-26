@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { ApiError, api, usePoll, type Candidates, type Grid, type Plan } from './api'
+import { ApiError, api, usePoll, type Candidates, type Grid, type Params, type Plan, type Recommendation } from './api'
 import { DIRECTION, coin, money } from './format'
 import { ErrorText, Field, Modal, NumberField } from './ui'
 import type { Action } from './GridTable'
@@ -19,16 +19,35 @@ function useAction() {
 
 type Done = (message: string, warning?: boolean) => void
 
-export function CreateDialog({ testnet, onClose, onDone }: { testnet: boolean; onClose: () => void; onDone: Done }) {
+const fill = (p: Params) => ({ direction: p.direction, leverage: String(p.leverage), levels: String(p.levels), spacing: String(p.spacing_pct), loss: String(p.max_loss_pct) })
+
+export function CreateDialog({ testnet, aiOn, preset, onClose, onDone }: {
+  testnet: boolean; aiOn: boolean; preset?: { pair: string; params?: Params }; onClose: () => void; onDone: Done
+}) {
   const { data, error: listError } = usePoll<Candidates>('/api/grids/candidates', 600_000)
   const list = data?.candidates ?? []
-  const [form, setForm] = useState({ pair: '', direction: 'auto', margin: '100', leverage: '3', levels: '15', spacing: '1', loss: '15' })
-  const set = (k: keyof typeof form) => (v: string) => { setForm(f => ({ ...f, [k]: v })); clear() }
+  const [form, setForm] = useState({
+    pair: preset?.pair ?? '', direction: 'auto', margin: '100', leverage: '3', levels: '15', spacing: '1', loss: '15', ...(preset?.params && fill(preset.params)),
+  })
+  const [tip, setTip] = useState<Recommendation>()
+  const [asking, setAsking] = useState<'market' | 'ai'>()
+  const set = (k: keyof typeof form) => (v: string) => { setForm(f => ({ ...f, [k]: v })); if (k === 'pair') setTip(undefined); clear() }
   const { busy, error, run, clear } = useAction()
   const pair = form.pair || list[0]?.pair || ''
   const candidate = list.find(c => c.pair === pair)
   const need = candidate ? candidate.unit_usdt * (Math.floor(+form.levels / 2) * 2 + 1) / +form.leverage : 0
   const conflict = error?.status === 409
+  const recommend = (source: 'market' | 'ai') => {
+    setAsking(source)
+    setTip(undefined)
+    void run(async () => {
+      try {
+        const r = await api<Recommendation>('/api/grids/recommend', { pair, ai: source === 'ai' })
+        setForm(f => ({ ...f, ...fill(r) }))
+        setTip(r)
+      } finally { setAsking(undefined) }
+    })
+  }
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
@@ -44,7 +63,7 @@ export function CreateDialog({ testnet, onClose, onDone }: { testnet: boolean; o
     <Modal title="新建网格" onClose={onClose}>
       <form onSubmit={submit} className="grid grid-cols-2 gap-3">
         <Field label="交易对（市值前 10）">
-          <select className="field text-sm" required value={pair} onChange={e => set('pair')(e.target.value)}>
+          <select className="field text-sm" required disabled={!!asking} value={pair} onChange={e => set('pair')(e.target.value)}>
             {list.map((c, i) => <option key={c.pair} value={c.pair}>{i + 1}. {coin(c.pair)} {c.name}</option>)}
           </select>
         </Field>
@@ -53,6 +72,19 @@ export function CreateDialog({ testnet, onClose, onDone }: { testnet: boolean; o
             {Object.entries(DIRECTION).map(([v, t]) => <option key={v} value={v}>{t}</option>)}
           </select>
         </Field>
+        <div className="border-edge bg-base col-span-2 rounded-lg border p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-dim mr-auto text-xs">推荐参数</span>
+            <button type="button" className="btn px-2.5 py-1 text-xs" disabled={busy || !pair} onClick={() => recommend('market')}>{asking === 'market' ? '计算中' : '按行情推荐'}</button>
+            {aiOn && <button type="button" className="btn px-2.5 py-1 text-xs" disabled={busy || !pair} onClick={() => recommend('ai')}>{asking === 'ai' ? 'AI 分析中' : 'AI 推荐'}</button>}
+          </div>
+          {asking === 'ai' && <p className="text-dim mt-2 text-xs">可能需要一两分钟，请不要关闭窗口。</p>}
+          {tip && <div className="mt-2 space-y-1 text-xs leading-relaxed">
+            <p>{tip.reasons.join('；')}</p>
+            <p className="text-dim">已填入下方{tip.source === 'ai' ? '（AI 推荐）' : ''}，可以修改。一侧挂单全部成交后打到止损，约亏投入的 {tip.stop_loss_pct}%。</p>
+            {tip.verdict === 'poor' && <p className="text-amber-300">这个币目前评分只有 {tip.score}，不建议开网格。</p>}
+          </div>}
+        </div>
         <NumberField label="投入（USDT）" min={1} step="any" value={form.margin} onChange={set('margin')} />
         <NumberField label="杠杆" min={1} max={20} step={1} value={form.leverage} onChange={set('leverage')} />
         <NumberField label="网格数量" min={4} max={50} step={1} value={form.levels} onChange={set('levels')} />
@@ -68,7 +100,7 @@ export function CreateDialog({ testnet, onClose, onDone }: { testnet: boolean; o
           <ErrorText>{listError && !list.length ? `交易对列表加载失败：${listError.message}` : error?.message}</ErrorText>
           <div className="flex justify-end gap-2 pt-1">
             <button type="button" className="btn" onClick={onClose}>取消</button>
-            <button className="btn btn-primary" disabled={busy || !pair}>{busy ? '启动中' : conflict ? '接管仓位并启动' : '启动'}</button>
+            <button className="btn btn-primary" disabled={busy || !pair}>{busy && !asking ? '启动中' : conflict ? '接管仓位并启动' : '启动'}</button>
           </div>
         </div>
       </form>

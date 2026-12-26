@@ -32,6 +32,17 @@ export interface Advice {
 }
 export interface AIState { configured: boolean; model?: string; interval_min: number; pairs: Advice[] }
 
+export interface Params { direction: string; spacing_pct: number; levels: number; leverage: number; max_loss_pct: number; stop_loss_pct: number }
+export interface Recommendation extends Params { source: 'market' | 'ai'; reasons: string[]; verdict: Verdict; score: number }
+export type Verdict = 'good' | 'fair' | 'poor'
+export interface Cluster { center: number; notional_musd: number; dist: number }
+export interface ScreenRow {
+  pair: string; running: boolean; error?: string
+  score?: number; verdict?: Verdict; reasons?: string[] | null; params?: Params
+  daily_range?: number; funding?: number | null; long_liq?: Cluster | null; short_liq?: Cluster | null
+}
+export interface Screening { at: string | null; busy: boolean; rows: ScreenRow[]; hub: boolean; hub_error?: string }
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message) }
 }

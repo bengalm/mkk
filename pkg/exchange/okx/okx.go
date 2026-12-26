@@ -239,6 +239,29 @@ func (o *OKXExchange) GetCandles(req exchange.CandleRequest) ([]exchange.Candle,
 	return candles, nil
 }
 
+// FundingRate returns the current funding rate of a swap; 0.0001 = 0.01%, positive
+// when longs pay.
+func (o *OKXExchange) FundingRate(pair string) (float64, error) {
+	data, err := o.request("GET", "/api/v5/public/funding-rate?instId="+convertPair(pair), nil)
+	if err != nil {
+		return 0, err
+	}
+	var rows []struct {
+		FundingRate string `json:"fundingRate"`
+	}
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return 0, fmt.Errorf("parse funding rate: %w", err)
+	}
+	if len(rows) == 0 {
+		return 0, fmt.Errorf("no funding rate for %s", pair)
+	}
+	rate, err := strconv.ParseFloat(rows[0].FundingRate, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse funding rate: %w", err)
+	}
+	return rate, nil
+}
+
 // GetOrderBook fetches the order book.
 func (o *OKXExchange) GetOrderBook(pair string, depth int) (*exchange.OrderBook, error) {
 	instID := convertPair(pair)

@@ -70,6 +70,13 @@ ai:
   reasoning_effort: "high"  # low, high, max; "" = the provider's default
   interval_minutes: 60      # 15 to 720
 
+# Adds estimated liquidation levels, long/short ratio and open interest to the
+# screening of pairs. Needs a running https://github.com/bengalm/datahub; its token
+# is in /root/datahub/state/api_token. Empty url = screening uses OKX data only.
+datahub:
+  url: ""                   # "http://127.0.0.1:8070" on the same server
+  token: ""
+
 logging:
   level: "info"      # debug, info, warn, error
   format: "console"  # console, json

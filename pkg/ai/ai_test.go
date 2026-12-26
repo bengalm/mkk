@@ -57,3 +57,23 @@ func TestAnalyze(t *testing.T) {
 		})
 	}
 }
+
+func TestSuggest(t *testing.T) {
+	content := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
+	}))
+	defer srv.Close()
+	c := New(Config{BaseURL: srv.URL, APIKey: "k", Model: "m"})
+	for in, ok := range map[string]bool{
+		`{"direction":"both","spacing_pct":0.8,"levels":12,"leverage":3,"reason":"r"}`: true,
+		`{"direction":"neutral","spacing_pct":0.8,"levels":12,"leverage":3}`:           false,
+		`{"direction":"both","levels":12,"leverage":3}`:                                false,
+		`{"direction":"both","spacing_pct":-1,"levels":12,"leverage":3}`:               false,
+	} {
+		content = in
+		if s, err := c.Suggest(context.Background(), "x"); (err == nil) != ok {
+			t.Errorf("%s: %+v %v", in, s, err)
+		}
+	}
+}

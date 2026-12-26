@@ -57,15 +57,9 @@ type Candidate struct {
 // Candidates returns the ten largest coins that trade as USDT perpetual on OKX,
 // without stablecoins. live is false when the built-in ranking had to be used.
 func (m *Manager) Candidates() (list []Candidate, live bool, err error) {
-	src, ok := m.opt.Exchange.(interface {
-		Swaps() (map[string]exchange.Instrument, error)
-	})
-	if !ok {
-		return nil, false, errors.New("交易所不支持列出合约")
-	}
-	swaps, err := src.Swaps()
+	swaps, err := m.swaps()
 	if err != nil {
-		return nil, false, fmt.Errorf("查询 OKX 合约失败: %w", err)
+		return nil, false, err
 	}
 	coins, live := m.market.ranking()
 	for _, c := range coins {
@@ -83,6 +77,20 @@ func (m *Manager) Candidates() (list []Candidate, live bool, err error) {
 		}
 	}
 	return list, live, nil
+}
+
+func (m *Manager) swaps() (map[string]exchange.Instrument, error) {
+	src, ok := m.opt.Exchange.(interface {
+		Swaps() (map[string]exchange.Instrument, error)
+	})
+	if !ok {
+		return nil, errors.New("交易所不支持列出合约")
+	}
+	all, err := src.Swaps()
+	if err != nil {
+		return nil, fmt.Errorf("查询 OKX 合约失败: %w", err)
+	}
+	return all, nil
 }
 
 func (m *Manager) isCandidate(pair string) (bool, error) {

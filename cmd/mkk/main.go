@@ -16,6 +16,7 @@ import (
 	"github.com/bengalm/mkk/pkg/ai"
 	"github.com/bengalm/mkk/pkg/backtest"
 	"github.com/bengalm/mkk/pkg/config"
+	"github.com/bengalm/mkk/pkg/datahub"
 	"github.com/bengalm/mkk/pkg/eventbus"
 	"github.com/bengalm/mkk/pkg/exchange"
 	"github.com/bengalm/mkk/pkg/exchange/okx"
@@ -356,6 +357,9 @@ func tradeCmd() *cobra.Command {
 						BaseURL: cfg.AI.BaseURL, APIKey: cfg.AI.APIKey,
 						Model: cfg.AI.Model, ReasoningEffort: cfg.AI.ReasoningEffort,
 					})
+				}
+				if cfg.Datahub.URL != "" {
+					opt.Hub = datahub.New(cfg.Datahub.URL, cfg.Datahub.Token)
 				}
 				grids := gridmgr.New(opt)
 				quit := make(chan struct{})

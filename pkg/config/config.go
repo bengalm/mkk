@@ -19,6 +19,28 @@ type Config struct {
 	Risk     RiskConfig     `yaml:"risk"`
 	Notifier NotifierConfig `yaml:"notifier"`
 	AI       AIConfig       `yaml:"ai"`
+	Datahub  DatahubConfig  `yaml:"datahub"`
+}
+
+// DatahubConfig points to a datahub server (github.com/bengalm/datahub), which
+// adds liquidation levels to the screening of pairs. An empty URL turns it off.
+type DatahubConfig struct {
+	URL   string `yaml:"url"`
+	Token string `yaml:"token"`
+}
+
+func (d DatahubConfig) validate() error {
+	if d.URL == "" {
+		return nil
+	}
+	u, err := url.Parse(d.URL)
+	if err != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("datahub.url must be an http or https address")
+	}
+	if d.Token == "" {
+		return fmt.Errorf("datahub.token is required")
+	}
+	return nil
 }
 
 // AIConfig selects the model that judges the trend of grids with direction
@@ -169,6 +191,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("server.token must have at least 16 characters")
 	}
 	if err := c.AI.validate(); err != nil {
+		return err
+	}
+	if err := c.Datahub.validate(); err != nil {
 		return err
 	}
 	if c.Exchange.Name == "" {

@@ -57,15 +57,64 @@ const instructions = `你是加密货币永续合约的趋势分析员。根据�
 - confidence 是 0 到 1 的小数，表示判断的把握；低于 0.6 时程序按双向处理。
 只输出一个 JSON 对象：{"direction":"long|short|neutral","confidence":0.0,"reason":"不超过 80 字的中文理由"}`
 
+const gridInstructions = `你是加密货币永续合约网格策略的参数顾问。根据用户给出的行情数据和统计，为新开的网格推荐参数。
+要求：
+- 只依据给出的数据，不要假设任何新闻或数据之外的信息。
+- 网格靠价格来回波动赚钱，怕单边行情。横盘用 both；方向明确才用 long 或 short；不确定用 auto（由程序持续判断）。
+- 以程序算出的参数为基准，有理由才调整。间距要明显高于来回手续费 0.04%。杠杆不能超过基准值。
+- 清算区是模型估算值，只作参考。
+只输出一个 JSON 对象：{"direction":"both|long|short|auto","spacing_pct":0.0,"levels":0,"leverage":0,"reason":"不超过 100 字的中文理由"}`
+
+// Suggestion holds grid settings proposed by the model.
+type Suggestion struct {
+	Direction  string  `json:"direction"` // auto, both, long, short
+	SpacingPct float64 `json:"spacing_pct"`
+	Levels     int     `json:"levels"`
+	Leverage   int     `json:"leverage"`
+	Reason     string  `json:"reason"`
+}
+
 // Analyze returns the trend for the market data in prompt.
 func (c *Client) Analyze(ctx context.Context, prompt string) (Trend, error) {
+	content, err := c.ask(ctx, instructions, prompt)
+	if err != nil {
+		return Trend{}, err
+	}
+	return parse(content)
+}
+
+// Suggest returns grid settings for the market data in prompt.
+func (c *Client) Suggest(ctx context.Context, prompt string) (Suggestion, error) {
+	content, err := c.ask(ctx, gridInstructions, prompt)
+	if err != nil {
+		return Suggestion{}, err
+	}
+	var s Suggestion
+	if err := decode(content, &s); err != nil {
+		return Suggestion{}, err
+	}
+	s.Direction = strings.ToLower(strings.TrimSpace(s.Direction))
+	switch s.Direction {
+	case "auto", "both", "long", "short":
+	default:
+		return Suggestion{}, fmt.Errorf("模型返回的方向无效: %q", clean(s.Direction))
+	}
+	if s.SpacingPct <= 0 || s.Levels <= 0 || s.Leverage <= 0 {
+		return Suggestion{}, errors.New("模型返回的参数不完整")
+	}
+	s.Reason = clean(s.Reason)
+	return s, nil
+}
+
+// ask sends one question and returns the text of the answer.
+func (c *Client) ask(ctx context.Context, system, prompt string) (string, error) {
 	type message struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	}
 	body := map[string]interface{}{
 		"model":           c.cfg.Model,
-		"messages":        []message{{"system", instructions}, {"user", prompt}},
+		"messages":        []message{{"system", system}, {"user", prompt}},
 		"response_format": map[string]string{"type": "json_object"},
 	}
 	if c.cfg.ReasoningEffort != "" {
@@ -73,22 +122,22 @@ func (c *Client) Analyze(ctx context.Context, prompt string) (Trend, error) {
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
-		return Trend{}, err
+		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+"/chat/completions", bytes.NewReader(data))
 	if err != nil {
-		return Trend{}, err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return Trend{}, fmt.Errorf("请求模型失败: %w", err)
+		return "", fmt.Errorf("请求模型失败: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReply))
 	if err != nil {
-		return Trend{}, fmt.Errorf("读取模型回复失败: %w", err)
+		return "", fmt.Errorf("读取模型回复失败: %w", err)
 	}
 
 	var reply struct {
@@ -103,35 +152,30 @@ func (c *Client) Analyze(ctx context.Context, prompt string) (Trend, error) {
 	}
 	parseErr := json.Unmarshal(raw, &reply)
 	if reply.Error != nil {
-		return Trend{}, fmt.Errorf("模型接口报错（HTTP %d，代码 %v）: %s", resp.StatusCode, reply.Error.Code, clean(reply.Error.Message))
+		return "", fmt.Errorf("模型接口报错（HTTP %d，代码 %v）: %s", resp.StatusCode, reply.Error.Code, clean(reply.Error.Message))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return Trend{}, fmt.Errorf("模型接口返回 HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("模型接口返回 HTTP %d", resp.StatusCode)
 	}
 	if parseErr != nil || len(reply.Choices) == 0 {
-		return Trend{}, errors.New("模型接口的回复格式无法识别")
+		return "", errors.New("模型接口的回复格式无法识别")
 	}
 	choice := reply.Choices[0]
 	if choice.FinishReason != "" && choice.FinishReason != "stop" {
-		return Trend{}, fmt.Errorf("模型没有完成回答（%s）", choice.FinishReason)
+		return "", fmt.Errorf("模型没有完成回答（%s）", choice.FinishReason)
 	}
-	return parse(choice.Message.Content)
+	return choice.Message.Content, nil
 }
 
 // parse is strict: an answer that is not clearly valid must not move money.
 func parse(content string) (Trend, error) {
-	// Some models wrap the object in a code fence
-	i, j := strings.Index(content, "{"), strings.LastIndex(content, "}")
-	if i < 0 || j < i {
-		return Trend{}, errors.New("模型没有返回 JSON")
-	}
 	var t struct {
 		Direction  string   `json:"direction"`
 		Confidence *float64 `json:"confidence"`
 		Reason     string   `json:"reason"`
 	}
-	if err := json.Unmarshal([]byte(content[i:j+1]), &t); err != nil {
-		return Trend{}, errors.New("模型返回的 JSON 无效")
+	if err := decode(content, &t); err != nil {
+		return Trend{}, err
 	}
 	t.Direction = strings.ToLower(strings.TrimSpace(t.Direction))
 	switch t.Direction {
@@ -143,6 +187,18 @@ func parse(content string) (Trend, error) {
 		return Trend{}, errors.New("模型返回的把握程度无效")
 	}
 	return Trend{Direction: t.Direction, Confidence: *t.Confidence, Reason: clean(t.Reason)}, nil
+}
+
+func decode(content string, v interface{}) error {
+	// Some models wrap the object in a code fence
+	i, j := strings.Index(content, "{"), strings.LastIndex(content, "}")
+	if i < 0 || j < i {
+		return errors.New("模型没有返回 JSON")
+	}
+	if err := json.Unmarshal([]byte(content[i:j+1]), v); err != nil {
+		return errors.New("模型返回的 JSON 无效")
+	}
+	return nil
 }
 
 // clean makes text from outside fit for logs and Telegram's HTML messages.

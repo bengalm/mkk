@@ -105,6 +105,12 @@ func (r *Repository) migrate() error {
 			result_json TEXT DEFAULT '',
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
+		`CREATE TABLE IF NOT EXISTS equity (
+			account TEXT NOT NULL,
+			ts INTEGER NOT NULL,
+			equity REAL NOT NULL,
+			PRIMARY KEY (account, ts)
+		)`,
 		`CREATE INDEX IF NOT EXISTS idx_trades_pair ON trades(pair)`,
 		`CREATE INDEX IF NOT EXISTS idx_trades_timestamp ON trades(timestamp)`,
 		`CREATE INDEX IF NOT EXISTS idx_candles_pair_tf ON candles(pair, timeframe)`,
@@ -288,16 +294,18 @@ func (r *Repository) GetTradeHistory(limit int) ([]map[string]interface{}, error
 	return results, nil
 }
 
-// GetPnLSummary returns daily P&L summary.
+// GetPnLSummary returns daily P&L, newest first, by local calendar day. The win
+// rate counts only trades that realized a profit or loss.
 func (r *Repository) GetPnLSummary(days int) ([]map[string]interface{}, error) {
 	since := time.Now().AddDate(0, 0, -days)
 	rows, err := r.db.Query(`
-		SELECT DATE(timestamp) as day, COUNT(*) as trades,
+		SELECT DATE(timestamp, 'localtime') as day, COUNT(*) as trades,
 			SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+			SUM(CASE WHEN pnl != 0 THEN 1 ELSE 0 END) as closes,
 			SUM(pnl) as total_pnl,
-			AVG(pnl) as avg_pnl
-		FROM trades WHERE timestamp >= ? AND reason != 'open'
-		GROUP BY DATE(timestamp) ORDER BY day DESC`, since)
+			SUM(fee) as fees
+		FROM trades WHERE julianday(timestamp) >= julianday(?) AND reason != 'open'
+		GROUP BY day ORDER BY day DESC`, since)
 	if err != nil {
 		return nil, err
 	}
@@ -306,19 +314,61 @@ func (r *Repository) GetPnLSummary(days int) ([]map[string]interface{}, error) {
 	var results []map[string]interface{}
 	for rows.Next() {
 		var day string
-		var trades, wins int
-		var totalPnL, avgPnL float64
-		if err := rows.Scan(&day, &trades, &wins, &totalPnL, &avgPnL); err != nil {
-			continue
+		var trades, wins, closes int
+		var totalPnL, fees float64
+		if err := rows.Scan(&day, &trades, &wins, &closes, &totalPnL, &fees); err != nil {
+			return nil, err
 		}
-		winRate := 0.0
-		if trades > 0 {
-			winRate = float64(wins) / float64(trades) * 100
+		winRate, avgPnL := 0.0, 0.0
+		if closes > 0 {
+			winRate = float64(wins) / float64(closes) * 100
+			avgPnL = totalPnL / float64(closes)
 		}
 		results = append(results, map[string]interface{}{
-			"date": day, "trades": trades, "wins": wins,
+			"date": day, "trades": trades, "wins": wins, "closes": closes,
 			"win_rate": winRate, "total_pnl": totalPnL, "avg_pnl": avgPnL,
+			"fees": fees, "net_pnl": totalPnL + fees,
 		})
 	}
-	return results, nil
+	return results, rows.Err()
+}
+
+// EquityPoint is the account equity at a moment.
+type EquityPoint struct {
+	Time   int64   `json:"t"` // unix seconds
+	Equity float64 `json:"equity"`
+}
+
+// SaveEquity records the equity of an account ("live" or "demo", which must not
+// mix) and drops records older than a year.
+func (r *Repository) SaveEquity(account string, at time.Time, equity float64) error {
+	if _, err := r.db.Exec(`INSERT OR REPLACE INTO equity (account, ts, equity) VALUES (?, ?, ?)`, account, at.Unix(), equity); err != nil {
+		return err
+	}
+	_, err := r.db.Exec(`DELETE FROM equity WHERE ts < ?`, at.AddDate(-1, 0, 0).Unix())
+	return err
+}
+
+// GetEquity returns the equity since a moment, thinned to about maxPoints: the
+// last record of each interval.
+func (r *Repository) GetEquity(account string, since time.Time, maxPoints int) ([]EquityPoint, error) {
+	step := int64(time.Since(since).Seconds()) / int64(maxPoints)
+	if step < 1 {
+		step = 1
+	}
+	// With MAX, SQLite takes the other columns from the same row
+	rows, err := r.db.Query(`SELECT MAX(ts), equity FROM equity WHERE account = ? AND ts >= ? GROUP BY ts / ? ORDER BY ts`, account, since.Unix(), step)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EquityPoint{}
+	for rows.Next() {
+		var p EquityPoint
+		if err := rows.Scan(&p.Time, &p.Equity); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }

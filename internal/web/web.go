@@ -3,10 +3,10 @@ package web
 import (
 	"crypto/sha256"
 	"crypto/subtle"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"strconv"
@@ -85,6 +85,8 @@ func (s *Server) auth(next http.Handler) http.Handler {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/grids", s.handleGrids)
+	s.mux.HandleFunc("GET /api/grids/candles", s.handleGridCandles)
+	s.mux.HandleFunc("GET /api/equity", s.handleEquity)
 	s.mux.HandleFunc("GET /api/grids/candidates", s.handleCandidates)
 	s.mux.HandleFunc("POST /api/grids/start", s.control(s.handleGridStart))
 	s.mux.HandleFunc("POST /api/grids/update", s.control(s.handleGridUpdate))
@@ -101,7 +103,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/strategy/stats", s.handleStrategyStats)
 
 	// Dashboard
-	s.mux.HandleFunc("/", s.handleDashboard)
+	s.mux.Handle("/", dashboard())
 }
 
 // control guards endpoints that move money: they do not exist without a token.
@@ -294,9 +296,58 @@ func (s *Server) handleCandles(w http.ResponseWriter, r *http.Request) {
 	s.jsonResponse(w, candles)
 }
 
-func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprint(w, dashboardHTML)
+// dashboard serves the built page. File names under assets/ contain a hash of
+// their content, so browsers may keep them; the page itself must stay fresh.
+func dashboard() http.Handler {
+	files, err := fs.Sub(dist, "dist")
+	if err != nil {
+		panic(err) // embedded at build time
+	}
+	server := http.FileServerFS(files)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Frame-Options", "DENY") // no clicking "close position" through a frame
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+		if strings.HasPrefix(r.URL.Path, "/assets/") {
+			h.Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			h.Set("Cache-Control", "no-cache")
+		}
+		server.ServeHTTP(w, r)
+	})
+}
+
+// handleEquity returns the equity history of the last ?hours.
+func (s *Server) handleEquity(w http.ResponseWriter, r *http.Request) {
+	hours, err := strconv.Atoi(r.URL.Query().Get("hours"))
+	if err != nil || hours < 1 || hours > 24*365 {
+		s.errorResponse(w, http.StatusBadRequest, "hours 必须在 1 到 8760 之间")
+		return
+	}
+	account := "live"
+	if s.grids != nil && s.grids.Testnet() {
+		account = "demo"
+	}
+	points, err := s.repo.GetEquity(account, time.Now().Add(-time.Duration(hours)*time.Hour), 300)
+	if err != nil {
+		s.errorResponse(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.jsonResponse(w, points)
+}
+
+func (s *Server) handleGridCandles(w http.ResponseWriter, r *http.Request) {
+	if s.grids == nil {
+		s.errorResponse(w, http.StatusServiceUnavailable, "当前没有运行 mkk trade grid")
+		return
+	}
+	candles, err := s.grids.Candles(r.URL.Query().Get("pair"), r.URL.Query().Get("timeframe"))
+	if err != nil {
+		s.errorResponse(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.jsonResponse(w, candles)
 }
 
 func (s *Server) jsonResponse(w http.ResponseWriter, data interface{}) {
@@ -310,5 +361,7 @@ func (s *Server) errorResponse(w http.ResponseWriter, code int, msg string) {
 	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-//go:embed dashboard.html
-var dashboardHTML string
+// dist is the built dashboard; its source is in /web (npm run build).
+//
+//go:embed all:dist
+var dist embed.FS

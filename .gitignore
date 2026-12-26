@@ -38,3 +38,6 @@ mkk.db-wal
 ai_signal*.json
 grid_state_*.json
 grids.json
+
+# Dashboard build tooling
+web/node_modules/

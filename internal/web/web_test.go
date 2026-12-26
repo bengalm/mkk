@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -42,9 +43,36 @@ func TestAuth(t *testing.T) {
 		{locked, "POST", "/api/grids/start", token, http.StatusBadRequest},
 		{locked, "POST", "/api/grids/stop", token, http.StatusBadRequest},
 		{locked, "GET", "/api/grids", token, http.StatusOK},
+		{locked, "GET", "/api/equity?hours=24", "", http.StatusUnauthorized},
+		{locked, "GET", "/api/equity?hours=0", token, http.StatusBadRequest},
+		{locked, "GET", "/api/grids/candles?pair=X&timeframe=1H", "", http.StatusUnauthorized},
+		{locked, "GET", "/api/grids/candles?pair=X&timeframe=1H", token, http.StatusBadGateway}, // no such grid
 	} {
 		if got := call(c.s, c.method, c.path, c.token); got != c.want {
 			t.Errorf("%s %s token=%q: %d, want %d", c.method, c.path, c.token, got, c.want)
+		}
+	}
+}
+
+// The page and every file it refers to must be in the binary.
+func TestDashboardIsEmbedded(t *testing.T) {
+	h := dashboard()
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w
+	}
+	page := get("/")
+	if page.Code != http.StatusOK || page.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatal(page.Code, page.Header())
+	}
+	assets := regexp.MustCompile(`/assets/[^"]+`).FindAllString(page.Body.String(), -1)
+	if len(assets) < 2 {
+		t.Fatal("no assets in the page")
+	}
+	for _, a := range assets {
+		if w := get(a); w.Code != http.StatusOK || w.Body.Len() == 0 {
+			t.Errorf("%s: %d; run npm run build in web/", a, w.Code)
 		}
 	}
 }

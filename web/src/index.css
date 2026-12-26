@@ -1,0 +1,63 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-base: #0b0f19;
+  --color-panel: #0f172a;
+  --color-raised: #16213a;
+  --color-edge: #1e2b45;
+  --color-ink: #e2e8f0;
+  --color-dim: #94a3b8;
+  /* Chart marks; the pair stays apart for color-blind readers */
+  --color-gain: #0ea5a4;
+  --color-loss: #ef4444;
+  /* The same for text, which needs more contrast */
+  --color-gain-ink: #5eead4;
+  --color-loss-ink: #fca5a5;
+  --font-sans: Inter, 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+}
+
+@layer base {
+  body {
+    @apply bg-base text-ink min-h-screen font-sans text-sm antialiased;
+    background-image: radial-gradient(1100px 480px at 75% -160px, rgb(34 211 238 / 0.07), transparent);
+    background-repeat: no-repeat;
+  }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: 0.45; }
+  :focus-visible { outline: 2px solid var(--color-cyan-400); outline-offset: 2px; }
+  dialog::backdrop { background: rgb(3 7 18 / 0.75); }
+  * { scrollbar-width: thin; scrollbar-color: #334155 transparent; }
+}
+
+@utility card {
+  background: var(--color-panel);
+  border: 1px solid rgb(34 211 238 / 0.16);
+  border-radius: 12px;
+  box-shadow: 0 0 22px -10px rgb(34 211 238 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.03);
+}
+@utility field {
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 10px;
+  color: var(--color-ink);
+  background: var(--color-base);
+  border: 1px solid var(--color-edge);
+  border-radius: 8px;
+  &:focus { border-color: var(--color-cyan-400); outline: none; }
+}
+@utility btn {
+  padding: 6px 12px;
+  white-space: nowrap;
+  color: var(--color-ink);
+  background: var(--color-raised);
+  border: 1px solid var(--color-edge);
+  border-radius: 8px;
+  &:hover:not(:disabled) { border-color: rgb(34 211 238 / 0.6); }
+}
+@utility btn-primary {
+  color: #062a33;
+  font-weight: 600;
+  background: var(--color-cyan-400);
+  border-color: var(--color-cyan-400);
+  &:hover:not(:disabled) { background: var(--color-cyan-300); }
+}

@@ -11,7 +11,7 @@
 - **Live Trading**: Real-time signal execution with risk management
 - **Risk Management**: Position limits, daily loss caps, drawdown protection, R:R filtering
 - **Multi-Pair Grids**: Run grids on several pairs at once, started and stopped on the dashboard
-- **Web Dashboard**: Real-time P&L, positions, trade history
+- **Web Dashboard**: Grid controls, candles with grid levels, equity curve, daily P&L, recent fills
 - **Event-Driven**: Pub/sub event bus for decoupled architecture
 - **Data Persistence**: SQLite for trades, positions, candles, backtest results
 
@@ -73,7 +73,20 @@ pkg/
   trader/         Live trading engine with risk management
   repository/     SQLite persistence layer
 internal/
-  web/            HTTP API + dashboard
+  web/            HTTP API; embeds the built dashboard (dist/)
+web/              Dashboard source (React, Tailwind CSS, Recharts)
+```
+
+### Changing the dashboard
+
+The built files in `internal/web/dist` are committed, so `go build` needs no
+Node. After a change in `web/`, rebuild them and then the binary:
+
+```bash
+cd web
+npm ci
+npm run dev     # development server; forwards /api to 127.0.0.1:8080
+npm run build   # writes internal/web/dist
 ```
 
 ## Strategy Interface
@@ -108,11 +121,13 @@ func init() {
 | `GET /api/status` | Engine status & stats |
 | `GET /api/positions` | Open positions |
 | `GET /api/trades` | Trade history |
-| `GET /api/pnl` | Daily P&L summary |
+| `GET /api/pnl` | Daily realized P&L and fees, by local day |
 | `GET /api/balance` | Balance & equity |
 | `GET /api/strategies` | Available strategies |
 | `GET /api/strategy/stats` | Stats of the running strategy (the first grid) |
 | `GET /api/grids` | All grids with their stats |
+| `GET /api/grids/candles?pair=BTC-USDT-SWAP&timeframe=15m` | Recent candles of a grid's pair (5m, 15m, 1H, 4H, 1D) |
+| `GET /api/equity?hours=24` | Account equity history |
 | `GET /api/grids/candidates` | Pairs that can be started |
 | `POST /api/grids/start` | Start a grid (needs `server.token`) |
 | `POST /api/grids/update` | Preview or change amount and loss limit (needs `server.token`) |
@@ -185,6 +200,10 @@ entry from `grids.json`.
 - **AI signal**: `ai_signal.json` applies to the `config.yaml` pair only. Others
   read `ai_signal_<PAIR>.json` next to the binary if it exists, and otherwise use
   the built-in trend detection.
+
+- **Equity curve**: `trade grid` records the account equity every minute, so the
+  curve starts when this version first runs. Deposits and withdrawals show in it
+  too. Demo and live accounts are kept apart.
 
 > The dashboard speaks plain HTTP. Do not expose it to the internet: set
 > `server.host: "127.0.0.1"` and use an SSH tunnel

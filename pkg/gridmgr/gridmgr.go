@@ -118,6 +118,7 @@ type Manager struct {
 	viewAt time.Time
 
 	market market
+	charts charts
 }
 
 // savedState is the content of grids.json.

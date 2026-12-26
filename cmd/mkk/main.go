@@ -6,6 +6,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	_ "github.com/bengalm/mkk/pkg/strategy/dca"
 	grid "github.com/bengalm/mkk/pkg/strategy/grid"
@@ -349,6 +350,7 @@ func tradeCmd() *cobra.Command {
 					OnFill:   saveTrade,
 				})
 				quit := make(chan struct{})
+				go recordEquity(ex, repo, cfg.Exchange.Testnet, quit)
 				startWebServer(cfg, repo, engine, nil, nil, grids)
 				if tn != nil {
 					tn.Send("🚀 <b>MKK Trading Bot Started</b>\nStrategy: grid")
@@ -516,6 +518,32 @@ func strategyConfig(cfg *config.Config, name string) map[string]interface{} {
 		}
 	}
 	return make(map[string]interface{})
+}
+
+// recordEquity stores the account equity every minute for the dashboard's curve.
+func recordEquity(ex exchange.Exchange, repo *repository.Repository, testnet bool, quit <-chan struct{}) {
+	account := "live"
+	if testnet {
+		account = "demo"
+	}
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		balances, err := ex.GetBalance("USDT")
+		if err != nil {
+			log.Warn().Err(err).Msg("Equity not recorded")
+		}
+		for _, b := range balances {
+			if err := repo.SaveEquity(account, time.Now(), b.Total); err != nil {
+				log.Warn().Err(err).Msg("Equity not recorded")
+			}
+		}
+		select {
+		case <-ticker.C:
+		case <-quit:
+			return
+		}
+	}
 }
 
 // stateDir is where grid state is kept: next to the binary.

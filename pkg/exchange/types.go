@@ -55,6 +55,7 @@ type Order struct {
 	Filled    float64     `json:"filled"`
 	Remaining float64     `json:"remaining"`
 	Status    OrderStatus `json:"status"`
+	ReduceOnly bool       `json:"reduce_only,omitempty"`
 	Timestamp time.Time   `json:"timestamp"`
 }
 

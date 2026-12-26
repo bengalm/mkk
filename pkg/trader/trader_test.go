@@ -26,6 +26,10 @@ func (f *fakeEx) PlaceOrder(r exchange.OrderRequest) (*exchange.Order, error) {
 }
 func (f *fakeEx) GetBalance(...string) ([]exchange.Balance, error) { return f.balances, nil }
 
+func (f *fakeEx) GetTicker(string) (*exchange.Ticker, error) {
+	return &exchange.Ticker{Last: 9}, nil
+}
+
 func sig(a strategy.SignalAction, price, amount float64) strategy.TradeSignal {
 	return strategy.TradeSignal{Action: a, Pair: "P", Price: price, Amount: amount, Type: exchange.OrderMarket}
 }
@@ -101,4 +105,37 @@ func TestSignalsBeforeStartAreKept(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("signals lost: %+v", e.GetPositions()["P"])
+}
+
+type closer struct {
+	initSignal
+	err   error
+	calls int
+}
+
+func (c *closer) EmergencyClose(string) error { c.calls++; return c.err }
+
+func TestDrawdownClosesBeforeStopping(t *testing.T) {
+	ex := &fakeEx{balances: []exchange.Balance{{Currency: "USDT", Total: 100}}}
+	e := NewEngine(ex, nil, DefaultRiskConfig(), nil, nil)
+	c := &closer{err: errors.New("timeout")}
+	if err := e.AddStrategy(c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100 && len(e.GetPositions()) == 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	ex.balances = []exchange.Balance{{Currency: "USDT", Total: 50}}
+	e.checkRiskLimits()
+	if !e.isRunning() {
+		t.Fatal("engine stopped although the strategy could not close")
+	}
+	c.err = nil
+	e.checkRiskLimits()
+	if e.isRunning() || c.calls != 2 || len(e.GetPositions()) != 0 {
+		t.Fatalf("running=%v calls=%d positions=%v", e.isRunning(), c.calls, e.GetPositions())
+	}
 }

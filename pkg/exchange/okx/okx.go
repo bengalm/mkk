@@ -422,6 +422,63 @@ func (o *OKXExchange) PlaceAlgoOrder(params map[string]interface{}) (string, err
 	return result[0].AlgoID, nil
 }
 
+// stopIDPrefix marks stop-losses placed by the bot. Others are left alone.
+const stopIDPrefix = "mkksl"
+
+// SetStopLoss replaces the bot's stop-loss for pair with one that closes the
+// whole position (Buy = long) at market once the last price reaches trigger.
+// It lives on the exchange and works while the bot is down. Net mode only.
+func (o *OKXExchange) SetStopLoss(pair string, position exchange.OrderSide, trigger float64) error {
+	// OKX accepts one full-close stop per position, so the old one goes first
+	if err := o.ClearStopLoss(pair); err != nil {
+		return err
+	}
+	side := exchange.Sell
+	if position == exchange.Sell {
+		side = exchange.Buy
+	}
+	_, err := o.PlaceAlgoOrder(map[string]interface{}{
+		"instId":          convertPair(pair),
+		"tdMode":          "isolated",
+		"side":            string(side),
+		"posSide":         "net",
+		"ordType":         "conditional",
+		"closeFraction":   "1", // the entire position, whatever its size by then
+		"reduceOnly":      true,
+		"slTriggerPx":     strconv.FormatFloat(trigger, 'f', -1, 64),
+		"slTriggerPxType": "last",
+		"slOrdPx":         "-1", // market
+		"algoClOrdId":     stopIDPrefix + strconv.FormatInt(time.Now().UnixNano(), 36),
+	})
+	return err
+}
+
+// ClearStopLoss cancels the stop-losses placed by SetStopLoss.
+func (o *OKXExchange) ClearStopLoss(pair string) error {
+	instID := convertPair(pair)
+	data, err := o.request("GET", "/api/v5/trade/orders-algo-pending?ordType=conditional&instId="+instID, nil)
+	if err != nil {
+		return fmt.Errorf("list stop-losses: %w", err)
+	}
+	var pending []struct {
+		AlgoID      string `json:"algoId"`
+		AlgoClOrdID string `json:"algoClOrdId"`
+	}
+	if err := json.Unmarshal(data, &pending); err != nil {
+		return fmt.Errorf("parse stop-losses: %w", err)
+	}
+	for _, a := range pending {
+		if !strings.HasPrefix(a.AlgoClOrdID, stopIDPrefix) {
+			continue
+		}
+		body := []map[string]string{{"algoId": a.AlgoID, "instId": instID}}
+		if _, err := o.request("POST", "/api/v5/trade/cancel-algos", body); err != nil {
+			return fmt.Errorf("cancel stop-loss: %w", err)
+		}
+	}
+	return nil
+}
+
 // PlaceOrder places a new order.
 func (o *OKXExchange) PlaceOrder(req exchange.OrderRequest) (*exchange.Order, error) {
 	instID := convertPair(req.Pair)
@@ -582,6 +639,8 @@ func (o *OKXExchange) placeBatch(reqs []exchange.OrderRequest) ([]*exchange.Orde
 		req := reqs[i]
 		out = append(out, &exchange.Order{
 			ID:       r.OrdID,
+			ClientID: req.ClientID,
+			ReduceOnly: req.ReduceOnly,
 			Pair:     req.Pair,
 			Side:     req.Side,
 			Type:     req.Type,

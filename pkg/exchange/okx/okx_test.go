@@ -138,3 +138,30 @@ func TestStreamRecoversFromFailedFirstDial(t *testing.T) {
 		t.Fatal("no data after the server came up")
 	}
 }
+
+func TestSetStopLossReplacesOnlyOwn(t *testing.T) {
+	var cancelled []string
+	var placed map[string]interface{}
+	o := testClient(t, func(r *http.Request) string {
+		switch r.URL.Path {
+		case "/api/v5/trade/orders-algo-pending":
+			return `{"code":"0","data":[{"algoId":"1","algoClOrdId":"mkkslabc"},{"algoId":"2","algoClOrdId":""}]}`
+		case "/api/v5/trade/cancel-algos":
+			var b []map[string]string
+			json.NewDecoder(r.Body).Decode(&b)
+			cancelled = append(cancelled, b[0]["algoId"])
+			return `{"code":"0","data":[{"algoId":"1","sCode":"0"}]}`
+		}
+		json.NewDecoder(r.Body).Decode(&placed)
+		return `{"code":"0","data":[{"algoId":"3","sCode":"0"}]}`
+	})
+	if err := o.SetStopLoss("SOL-USDT-SWAP", exchange.Buy, 95.5); err != nil {
+		t.Fatal(err)
+	}
+	if len(cancelled) != 1 || cancelled[0] != "1" {
+		t.Fatalf("cancelled %v", cancelled)
+	}
+	if placed["side"] != "sell" || placed["slTriggerPx"] != "95.5" || placed["closeFraction"] != "1" || placed["reduceOnly"] != true {
+		t.Fatalf("placed %v", placed)
+	}
+}

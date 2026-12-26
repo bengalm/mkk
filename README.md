@@ -37,8 +37,12 @@ cp config.example.yaml config.yaml
 # Paper trade
 ./mkk paper rsi --balance 10000
 
-# Live trade (CAUTION!)
+# Live trade (CAUTION! needs `paper: false`)
 ./mkk trade rsi
+
+# Grid: trades on the exchange directly, so `paper grid` is refused.
+# To try it safely set `exchange.testnet: true` with OKX demo API keys.
+./mkk trade grid
 
 # Web dashboard
 ./mkk serve --port 8080
@@ -63,6 +67,7 @@ pkg/
     rsi/          RSI crossover strategy
   backtest/       Backtesting engine with performance metrics
   paper/          Paper trading engine (simulated)
+  notifier/       Telegram notifications
   trader/         Live trading engine with risk management
   repository/     SQLite persistence layer
 internal/
@@ -104,6 +109,7 @@ func init() {
 | `GET /api/pnl` | Daily P&L summary |
 | `GET /api/balance` | Balance & equity |
 | `GET /api/strategies` | Available strategies |
+| `GET /api/strategy/stats` | Stats of the running strategy |
 | `GET /api/candles?pair=BTC-USDT&timeframe=1h` | Candle data |
 | `GET /` | Web dashboard |
 
@@ -114,6 +120,24 @@ func init() {
 - **Max Drawdown**: Auto-shutdown on excessive drawdown
 - **R:R Filter**: Reject signals below minimum risk/reward ratio
 - **Max Open Positions**: Limit concurrent positions
+
+The limits above apply to signal strategies (DCA, RSI). When the drawdown limit
+is hit, the engine closes all positions, including the grid's, and retries until
+that succeeds.
+
+### Grid protection
+
+| What | Behaviour |
+|------|-----------|
+| Price stop-loss | Follows the net position in every direction mode: below the range for a long, above it for a short. While a position is open it only tightens (`stop_anchor`). |
+| Stop-loss on OKX | The same level is kept on the exchange as a market order that closes the whole position, so it works while the bot is down (`exchange_stop`). If it cannot be placed you are notified and it is retried every 30 s. |
+| Drawdown / run time | `max_drawdown_pct`, `max_runtime_hours`: cancel all orders and close the position. Run time counts from each start. |
+| Failed cancel or close | Retried every 30 s. |
+| Restart | Profit, trade count, drawdown baseline and stop levels are resumed from `grid_state.json` next to the binary. Not resumed after an emergency close or when older than 7 days. Orders left by a crash are cancelled; orders you placed by hand are kept. |
+
+A normal shutdown cancels the grid's orders but **keeps the position**, protected
+by the stop-loss on OKX. When upgrading from a version without this section, stop
+the old bot normally: its orders carry no marker and cannot be cleaned up later.
 
 ## Configuration
 

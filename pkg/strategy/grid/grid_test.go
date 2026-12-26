@@ -25,7 +25,10 @@ type fakeExchange struct {
 	posErrs   int   // fail this many GetPositions calls
 	batchErr  error // returned after accepting batchKeep orders
 	batchKeep int
-	reported  bool    // whether accepted orders are returned with batchErr
+	reported  bool // whether accepted orders are returned with batchErr
+	cancelErr error
+	stop      *exchangeStop // stop-loss held by the exchange
+	stopErr   error
 	recent    float64 // half-range of the latest 14 candles, default 1
 }
 
@@ -35,7 +38,7 @@ func newFake(price float64) *fakeExchange {
 
 func (f *fakeExchange) add(r exchange.OrderRequest) *exchange.Order {
 	f.seq++
-	o := exchange.Order{ID: fmt.Sprint(f.seq), Pair: r.Pair, Side: r.Side, Type: r.Type, Price: r.Price, Amount: r.Amount}
+	o := exchange.Order{ID: fmt.Sprint(f.seq), ClientID: r.ClientID, ReduceOnly: r.ReduceOnly, Pair: r.Pair, Side: r.Side, Type: r.Type, Price: r.Price, Amount: r.Amount}
 	if r.Type == exchange.OrderMarket {
 		f.market = append(f.market, r)
 	} else {
@@ -104,6 +107,9 @@ func (f *fakeExchange) BatchPlaceOrders(rs []exchange.OrderRequest) ([]*exchange
 func (f *fakeExchange) CancelOrder(_, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.cancelErr != nil {
+		return f.cancelErr
+	}
 	delete(f.live, id)
 	return nil
 }
@@ -116,6 +122,32 @@ func (f *fakeExchange) GetOpenOrders(string) ([]exchange.Order, error) {
 		out = append(out, o)
 	}
 	return out, nil
+}
+
+func (f *fakeExchange) SetStopLoss(_ string, side exchange.OrderSide, price float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stopErr != nil {
+		return f.stopErr
+	}
+	f.stop = &exchangeStop{side: side, price: price}
+	return nil
+}
+
+func (f *fakeExchange) ClearStopLoss(string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stop = nil
+	return nil
+}
+
+func (f *fakeExchange) hold(side exchange.OrderSide, size, entry float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.positions = nil
+	if size > 0 {
+		f.positions = []exchange.Position{{Pair: "SOL-USDT-SWAP", Side: side, Size: size, EntryPrice: entry}}
+	}
 }
 
 func (f *fakeExchange) sides() (buys, sells int) {
@@ -145,6 +177,7 @@ func startGrid(t *testing.T, ex *fakeExchange, cfg map[string]interface{}) *Grid
 	c := map[string]interface{}{
 		"pair": "SOL-USDT-SWAP", "direction": "both", "grid_levels": 10, "spacing_pct": 1.0,
 		"ai_signal_path": filepath.Join(t.TempDir(), "none.json"),
+		"state_path":     filepath.Join(t.TempDir(), "state.json"),
 	}
 	for k, v := range cfg {
 		c[k] = v
@@ -253,23 +286,6 @@ func TestFailedBatchDoesNotDuplicate(t *testing.T) {
 		if len(g.activeOrders) != len(ex.live) || len(ex.live) != len(g.gridPrices) {
 			t.Fatalf("reported=%v: tracked=%d live=%d levels=%d", reported, len(g.activeOrders), len(ex.live), len(g.gridPrices))
 		}
-	}
-}
-
-func TestLoadStateRoundTrip(t *testing.T) {
-	ex := newFake(100)
-	g := startGrid(t, ex, nil)
-	g.statePath = filepath.Join(t.TempDir(), "state.json")
-	g.profit = 12.5
-	if err := g.SaveState(); err != nil {
-		t.Fatal(err)
-	}
-	g.profit = 0
-	if err := g.LoadState(); err != nil {
-		t.Fatal(err)
-	}
-	if g.profit != 12.5 || len(g.activeOrders) != len(ex.live) {
-		t.Fatalf("profit=%v orders=%d", g.profit, len(g.activeOrders))
 	}
 }
 
@@ -398,5 +414,177 @@ func TestSpacingWidensOnceAndReturns(t *testing.T) {
 	candleCheck(g)
 	if g.spacingPct != 0.3 {
 		t.Fatalf("spacing stuck at %v", g.spacingPct)
+	}
+}
+
+// tidy runs one maintenance round, as the background loop would.
+func tidy(g *GridStrategy) {
+	g.opMu.Lock()
+	defer g.opMu.Unlock()
+	g.maintain()
+}
+
+func TestBothModeStopFollowsPosition(t *testing.T) {
+	for _, side := range []exchange.OrderSide{exchange.Buy, exchange.Sell} {
+		ex := newFake(100)
+		g := startGrid(t, ex, nil)
+		g.OnTick(exchange.Ticker{Last: g.stopLow - 1})
+		if g.stopped {
+			t.Fatal("stopped without a position")
+		}
+		ex.hold(side, 2, 100)
+		tidy(g)
+		against, inFavour := g.stopLow-0.01, g.stopHigh+0.01
+		want := g.stopLow
+		if side == exchange.Sell {
+			against, inFavour, want = inFavour, against, g.stopHigh
+		}
+		if ex.stop == nil || ex.stop.side != side || ex.stop.price != want {
+			t.Fatalf("%s: exchange stop %+v, want %v", side, ex.stop, want)
+		}
+		g.lastRebuild = time.Now() // keep auto-shift out of it
+		g.OnTick(exchange.Ticker{Last: inFavour})
+		if g.stopped {
+			t.Fatalf("%s: stopped on the winning side", side)
+		}
+		g.OnTick(exchange.Ticker{Last: against})
+		if !g.stopped || len(ex.market) != 1 || ex.market[0].Side == side || ex.stop != nil {
+			t.Fatalf("%s: stopped=%v market=%+v stop=%+v", side, g.stopped, ex.market, ex.stop)
+		}
+	}
+}
+
+func TestStopOnlyTightensWhileHolding(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, nil)
+	ex.hold(exchange.Buy, 1, 100)
+	tidy(g)
+	before := g.stopLow
+	g.lowPrice -= 20
+	g.refreshStops()
+	if g.stopLow != before {
+		t.Fatalf("stop loosened %v → %v", before, g.stopLow)
+	}
+	g.lowPrice += 25
+	g.refreshStops()
+	if g.stopLow <= before {
+		t.Fatal("stop did not tighten")
+	}
+	tight := g.stopLow
+	g.lowPrice -= 25
+	ex.hold(exchange.Buy, 0, 0)
+	tidy(g)
+	if g.stopLow >= tight || ex.stop != nil {
+		t.Fatalf("anchor kept after closing: %v, exchange stop %+v", g.stopLow, ex.stop)
+	}
+}
+
+func TestExchangeStopIsRetried(t *testing.T) {
+	ex := newFake(100)
+	ex.stopErr = errors.New("rejected")
+	g := startGrid(t, ex, nil)
+	ex.hold(exchange.Buy, 1, 100)
+	tidy(g)
+	ex.stopErr = nil
+	tidy(g)
+	if ex.stop == nil {
+		t.Fatal("exchange stop not retried")
+	}
+}
+
+func TestExchangeStopFillHaltsGrid(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, nil)
+	ex.hold(exchange.Buy, 1, 100)
+	tidy(g)
+	ex.price = g.stopLow - 1
+	ex.hold(exchange.Buy, 0, 0)
+	tidy(g)
+	if !g.stopped || len(ex.live) != 0 {
+		t.Fatalf("stopped=%v live=%d", g.stopped, len(ex.live))
+	}
+}
+
+func TestRebuildKeepsPositionCovered(t *testing.T) {
+	for dir, side := range map[string]exchange.OrderSide{"long": exchange.Buy, "short": exchange.Sell} {
+		ex := newFake(100)
+		g := startGrid(t, ex, map[string]interface{}{"direction": dir})
+		size := g.quantityPerGrid * 2.5
+		ex.hold(side, size, 101)
+		g.lastRebuild = time.Time{}
+		if err := g.rebuildGrid("auto_shift"); err != nil {
+			t.Fatal(err)
+		}
+		covered := 0.0
+		for _, o := range ex.live {
+			if !o.ReduceOnly {
+				continue
+			}
+			covered += o.Amount
+			if o.Side == side || (side == exchange.Buy && o.Price <= 101) || (side == exchange.Sell && o.Price >= 100) {
+				t.Fatalf("%s: bad close order %+v", dir, o)
+			}
+		}
+		if diff := covered - size; diff > 1e-6 || diff < -1e-6 {
+			t.Fatalf("%s: close orders cover %v of %v", dir, covered, size)
+		}
+	}
+}
+
+func TestFailedCancelIsRetried(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, nil)
+	ex.cancelErr = errors.New("timeout")
+	_ = g.EmergencyClose("test")
+	if len(ex.live) == 0 || len(g.orphans) != len(ex.live) {
+		t.Fatalf("live=%d orphans=%d", len(ex.live), len(g.orphans))
+	}
+	ex.cancelErr = nil
+	ex.hold(exchange.Buy, 1, 100) // one of them filled in the meantime
+	tidy(g)
+	if len(ex.live) != 0 || len(g.orphans) != 0 || len(ex.market) != 1 {
+		t.Fatalf("live=%d orphans=%d market=%+v", len(ex.live), len(g.orphans), ex.market)
+	}
+}
+
+func TestEmergencyCloseReportsFailureAndRetries(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, nil)
+	ex.hold(exchange.Buy, 1, 100)
+	ex.posErrs = 3
+	if err := g.EmergencyClose("test"); err == nil {
+		t.Fatal("failure not reported")
+	}
+	tidy(g)
+	if len(ex.market) != 1 || g.closePending {
+		t.Fatalf("market=%+v pending=%v", ex.market, g.closePending)
+	}
+}
+
+func TestRestartResumesState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	cfg := map[string]interface{}{"state_path": path}
+	ex := newFake(100)
+	g := startGrid(t, ex, cfg)
+	ex.hold(exchange.Buy, 1, 100)
+	tidy(g)
+	g.profit, g.startEquity, g.stopLow = 12.5, 1200, 97.5
+	if err := g.SaveState(); err != nil {
+		t.Fatal(err)
+	}
+	// Crash: orders stay live, one of them placed by hand
+	ex.add(exchange.OrderRequest{Pair: g.pair, Side: exchange.Buy, Price: 50, Amount: 1})
+	n := startGrid(t, ex, cfg)
+	if n.profit != 12.5 || n.startEquity != 1200 || n.stopLow < 97.5 {
+		t.Fatalf("profit=%v equity=%v stop=%v", n.profit, n.startEquity, n.stopLow)
+	}
+	if len(ex.live) != len(n.activeOrders)+1 {
+		t.Fatalf("live=%d tracked=%d: want only the manual order extra", len(ex.live), len(n.activeOrders))
+	}
+
+	_ = n.EmergencyClose("test")
+	ex.hold(exchange.Buy, 0, 0)
+	if f := startGrid(t, ex, cfg); f.profit != 0 || f.startEquity != 1000 {
+		t.Fatalf("resumed after an emergency close: profit=%v equity=%v", f.profit, f.startEquity)
 	}
 }

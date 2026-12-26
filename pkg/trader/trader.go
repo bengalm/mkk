@@ -434,68 +434,108 @@ func (e *Engine) openPosition(sig strategy.TradeSignal) {
 // closePositionFromSignal closes a position based on signal.
 func (e *Engine) closePositionFromSignal(sig strategy.TradeSignal) {
 	e.mu.RLock()
-	pos, exists := e.positions[sig.Pair]
+	_, exists := e.positions[sig.Pair]
 	e.mu.RUnlock()
 	if !exists {
 		log.Warn().Str("pair", sig.Pair).Msg("No position to close")
 		return
 	}
+	_ = e.closePosition(sig.Pair, sig.Price) // reported inside
+}
+
+// closePosition market-closes a tracked position; price is used for the PnL.
+func (e *Engine) closePosition(pair string, price float64) error {
+	e.mu.RLock()
+	pos, exists := e.positions[pair]
+	e.mu.RUnlock()
+	if !exists {
+		return nil
+	}
+
 	closeSide := exchange.Sell
 	if pos.Side == exchange.Sell {
 		closeSide = exchange.Buy
 	}
 
 	_, err := e.exchange.PlaceOrder(exchange.OrderRequest{
-		Pair:       sig.Pair,
+		Pair:       pair,
 		Side:       closeSide,
 		Type:       exchange.OrderMarket,
 		Amount:     pos.Amount,
 		ReduceOnly: true,
 	})
 	if err != nil {
-		log.Error().Err(err).Str("pair", sig.Pair).Msg("Failed to close position")
-		e.notifier.NotifyError("close_position", fmt.Sprintf("Failed to close %s: %v", sig.Pair, err))
-		return
+		log.Error().Err(err).Str("pair", pair).Msg("Failed to close position")
+		e.notifier.NotifyError("close_position", fmt.Sprintf("Failed to close %s: %v", pair, err))
+		return err
 	}
 
-	pnl := 0.0
-	if pos.Side == exchange.Buy {
-		pnl = (sig.Price - pos.EntryPrice) * pos.Amount
-	} else {
-		pnl = (pos.EntryPrice - sig.Price) * pos.Amount
+	pnl := (price - pos.EntryPrice) * pos.Amount
+	if pos.Side == exchange.Sell {
+		pnl = -pnl
 	}
 
 	// Only forget the position once the close order is accepted, so a failed
 	// close can be retried.
 	e.mu.Lock()
-	delete(e.positions, sig.Pair)
+	delete(e.positions, pair)
 	e.dailyPnL += pnl
 	dailyPnL := e.dailyPnL
 	e.mu.Unlock()
 
 	// Delete position from repository
 	if e.repo != nil {
-		if err := e.repo.DeletePosition(pos.Pair); err != nil {
-			log.Error().Err(err).Str("pair", pos.Pair).Msg("Failed to delete position from repository")
+		if err := e.repo.DeletePosition(pair); err != nil {
+			log.Error().Err(err).Str("pair", pair).Msg("Failed to delete position from repository")
 		}
 	}
 
 	log.Info().
-		Str("pair", sig.Pair).
+		Str("pair", pair).
 		Float64("pnl", pnl).
 		Float64("daily_pnl", dailyPnL).
 		Msg("Position closed")
 
 	if e.bus != nil {
 		e.bus.Publish(eventbus.TopicTrade, map[string]interface{}{
-			"pair":  sig.Pair,
+			"pair":  pair,
 			"pnl":   pnl,
-			"price": sig.Price,
+			"price": price,
 		})
 	}
 
 	// Send notification
-	e.notifier.NotifyPnL(sig.Pair, pnl)
+	e.notifier.NotifyPnL(pair, pnl)
+	return nil
+}
+
+// emergencyCloser is implemented by strategies that trade on the exchange
+// directly, so the engine does not know their positions.
+type emergencyCloser interface {
+	EmergencyClose(reason string) error
+}
+
+// closeEverything closes all positions and returns the first failure.
+func (e *Engine) closeEverything(reason string) error {
+	var firstErr error
+	fail := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, s := range e.manager.List() {
+		if c, ok := s.(emergencyCloser); ok {
+			fail(c.EmergencyClose(reason))
+		}
+	}
+	for pair, pos := range e.GetPositions() {
+		price := pos.EntryPrice
+		if tk, err := e.exchange.GetTicker(pair); err == nil {
+			price = tk.Last
+		}
+		fail(e.closePosition(pair, price))
+	}
+	return firstErr
 }
 
 // checkRiskLimits monitors drawdown.
@@ -526,9 +566,15 @@ func (e *Engine) checkRiskLimits() {
 		log.Error().
 			Float64("drawdown", drawdown).
 			Float64("max", e.risk.MaxDrawdownPct).
-			Msg("Max drawdown exceeded! Stopping engine")
+			Msg("Max drawdown exceeded! Closing positions and stopping engine")
 
 		e.notifier.NotifyRiskAlert(fmt.Sprintf("Max drawdown exceeded: %.2f%% (limit: %.2f%%)", drawdown, e.risk.MaxDrawdownPct))
+		if err := e.closeEverything("engine_max_drawdown"); err != nil {
+			// Stay alive: the next check tries again
+			log.Error().Err(err).Msg("Positions not fully closed, engine keeps running to retry")
+			e.notifier.NotifyError("max_drawdown", fmt.Sprintf("Positions not fully closed, retrying: %v", err))
+			return
+		}
 		e.Stop()
 	}
 }

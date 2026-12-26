@@ -71,6 +71,14 @@ var emergencyRetryDelay = time.Second
 // breakoutCheckInterval limits position lookups while price is out of range.
 const breakoutCheckInterval = 10 * time.Second
 
+// gridOrder is a live order. Its price is kept here because a closing and an
+// opening order can share a level.
+type gridOrder struct {
+	price      float64
+	side       exchange.OrderSide
+	reduceOnly bool
+}
+
 // GridStrategy — geometric grid with AI trend, risk management, notifications.
 type GridStrategy struct {
 	strategy.BaseStrategy
@@ -86,7 +94,8 @@ type GridStrategy struct {
 	leverage        int
 	isSwap          bool
 	orders          map[float64]string // price -> orderID
-	activeOrders    map[string]bool    // orderID -> active
+	activeOrders    map[string]gridOrder // orderID -> live order
+	orphans         map[string]bool      // orders whose cancel failed
 	profit          float64
 	totalTrades     int
 
@@ -137,8 +146,19 @@ type GridStrategy struct {
 	lastBreakoutChk time.Time
 
 	// Stop-loss
-	stopLossPrice float64
+	stopLossPrice float64 // the relevant one of the two levels below
+	stopLow       float64 // closes a long
+	stopHigh      float64 // closes a short
+	stopAnchor    bool    // stops only tighten while a position is open
+	exchangeStop  bool    // also keep the stop on the exchange
+	exStop        *exchangeStop // last one placed; nil = unknown
+	exStopAlerted bool
 	stopped       bool
+	closePending  bool // stopped, but the position could not be closed yet
+
+	// Net position, long positive
+	netPos     float64
+	entryPrice float64
 
 	// Drawdown kill switch
 	maxDrawdownPct float64
@@ -197,6 +217,7 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	} else {
 		g.statePath = "grid_state.json"
 	}
+	g.statePath = strategy.GetStringParam(config, "state_path", g.statePath) // "" = no state file
 
 	// Geometric spacing (%)
 	g.spacingPct = strategy.GetFloatParam(config, "spacing_pct", 0)
@@ -219,6 +240,8 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	g.shiftThreshold = strategy.GetFloatParam(config, "shift_threshold", 2.0)
 
 	// Stop-loss & drawdown
+	g.stopAnchor = strategy.GetBoolParam(config, "stop_anchor", true)
+	g.exchangeStop = strategy.GetBoolParam(config, "exchange_stop", true)
 	g.maxDrawdownPct = strategy.GetFloatParam(config, "max_drawdown_pct", 0.10)
 
 	// Volatility filter
@@ -234,7 +257,9 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 		strings.Contains(strings.ToUpper(g.pair), "-FUTURES")
 
 	g.orders = make(map[float64]string)
-	g.activeOrders = make(map[string]bool)
+	g.activeOrders = make(map[string]gridOrder)
+	g.orphans = make(map[string]bool)
+	g.aiPollStop = make(chan struct{})
 	g.gridPrices = make([]float64, 0)
 	g.startTime = time.Now()
 
@@ -249,6 +274,15 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 
 	// Get starting equity
 	g.startEquity = g.getEquity()
+
+	// Take over whatever an earlier run left behind
+	if err := g.refreshPosition(); err != nil {
+		return err
+	}
+	g.restoreState()
+	if err := g.cancelLeftovers(); err != nil {
+		return err
+	}
 
 	// Dynamic position sizing based on available balance
 	if g.dynamicSizing {
@@ -265,7 +299,7 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	}
 
 	// Stop-loss
-	g.stopLossPrice = g.calcStopLoss()
+	g.refreshStops()
 
 	// Load AI signal if available, otherwise detect trend via EMA.
 	// NOTE: loadAISignal/detectTrend may trigger rebuildGrid which places orders.
@@ -316,11 +350,13 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 
 	// Start independent AI signal polling (not dependent on OnTick/ticker)
 	if g.autoTrend {
-		g.aiPollStop = make(chan struct{})
 		go g.aiSignalPollLoop()
 		go g.autoShiftPollLoop()
 		log.Info().Msg("AI signal poll goroutine started (independent of ticker)")
 	}
+
+	go g.maintenanceLoop()
+	g.syncExchangeStop() // protects a position carried over from before
 
 	// Place initial grid orders — but only if rebuildGrid hasn't already
 	// placed them during loadAISignal/detectTrend above (BUG10 fix).
@@ -328,7 +364,10 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 		log.Info().Int("existing_orders", len(g.activeOrders)).Msg("Grid orders already placed during Init (AI/trend), skipping duplicate placeGridOrders")
 		return nil
 	}
-	return g.placeGridOrders()
+	if err := g.placeGridOrders(); err != nil {
+		return err
+	}
+	return g.saveState()
 }
 
 // ── AI Signal File ──
@@ -397,20 +436,18 @@ func (g *GridStrategy) loadAISignal() error {
 		Msg("AI signal loaded")
 
 	if prevDir != g.effectiveDir {
-		// The old level is on the wrong side for the new direction and would
-		// trigger an immediate stop-out.
-		g.stopLossPrice = g.calcStopLoss()
+		g.refreshStops()
 	}
 
 	// Update stop-loss from AI signal if provided
-	if sig.StopHint > 0 {
-		if g.effectiveDir == DirShort && sig.StopHint > g.stopLossPrice {
-			g.stopLossPrice = sig.StopHint
-			log.Info().Float64("stop_loss", g.stopLossPrice).Msg("Stop-loss updated from AI signal")
-		} else if g.effectiveDir == DirLong && (sig.StopHint < g.stopLossPrice || g.stopLossPrice == 0) {
-			g.stopLossPrice = sig.StopHint
-			log.Info().Float64("stop_loss", g.stopLossPrice).Msg("Stop-loss updated from AI signal")
+	// A hint only widens the stop, so it must not override an open position's.
+	if sig.StopHint > 0 && g.netPos == 0 {
+		if g.effectiveDir == DirShort && sig.StopHint > g.stopHigh {
+			g.stopHigh = sig.StopHint
+		} else if g.effectiveDir == DirLong && (sig.StopHint < g.stopLow || g.stopLow == 0) {
+			g.stopLow = sig.StopHint
 		}
+		g.updateStopLossPrice()
 	}
 
 	// Rebuild grid if direction changed
@@ -854,9 +891,7 @@ func (g *GridStrategy) detectTrend() error {
 	g.lastTrendChk = time.Now()
 
 	if prevDir != g.effectiveDir {
-		// The old level is on the wrong side for the new direction and would
-		// trigger an immediate stop-out.
-		g.stopLossPrice = g.calcStopLoss()
+		g.refreshStops()
 	}
 
 	log.Info().
@@ -894,7 +929,7 @@ func (g *GridStrategy) placeGridOrders() error {
 		Msg("Placing geometric grid orders")
 
 	// Collect orders for batch placement
-	var batchReqs []exchange.OrderRequest
+	batchReqs := g.closeOrders(ticker.Last)
 
 	for _, price := range g.gridPrices {
 		var side exchange.OrderSide
@@ -928,6 +963,7 @@ func (g *GridStrategy) placeGridOrders() error {
 				Price:      price,
 				Amount:     g.quantityPerGrid,
 				ReduceOnly: false,
+				ClientID:   newClientID(),
 			})
 		}
 	}
@@ -957,7 +993,7 @@ func (g *GridStrategy) trackOrders(orders []*exchange.Order) {
 	defer g.gridMu.Unlock()
 	for _, order := range orders {
 		g.orders[order.Price] = order.ID
-		g.activeOrders[order.ID] = true
+		g.activeOrders[order.ID] = gridOrder{price: order.Price, side: order.Side, reduceOnly: order.ReduceOnly}
 	}
 }
 
@@ -969,43 +1005,60 @@ func (g *GridStrategy) placeMissingOrders(reqs []exchange.OrderRequest) error {
 	if err != nil {
 		return fmt.Errorf("batch failed and live orders are unknown, not retrying: %w", err)
 	}
-	type key struct {
-		price float64
-		side  exchange.OrderSide
-	}
-	liveBy := make(map[key]*exchange.Order, len(live))
+	liveBy := make(map[string]*exchange.Order, len(live))
 	for i := range live {
-		liveBy[key{live[i].Price, live[i].Side}] = &live[i]
+		liveBy[live[i].ClientID] = &live[i]
 	}
 	for _, req := range reqs {
-		if o, ok := liveBy[key{req.Price, req.Side}]; ok {
+		if o, ok := liveBy[req.ClientID]; ok {
+			o.ReduceOnly = req.ReduceOnly
 			g.trackOrders([]*exchange.Order{o})
 			continue
 		}
-		g.placeOrderAt(req.Price, req.Side, req.ReduceOnly)
+		req.ClientID = newClientID()
+		g.placeOrder(req)
 	}
 	return nil
 }
 
-func (g *GridStrategy) placeOrderAt(price float64, side exchange.OrderSide, reduceOnly bool) {
-	req := exchange.OrderRequest{
+// placeOrderAt places a limit order; amount 0 means the grid quantity.
+func (g *GridStrategy) placeOrderAt(price float64, side exchange.OrderSide, reduceOnly bool, amount float64) {
+	if amount <= 0 {
+		amount = g.quantityPerGrid
+	}
+	g.placeOrder(exchange.OrderRequest{
 		Pair:       g.pair,
 		Side:       side,
 		Type:       exchange.OrderLimit,
 		Price:      price,
-		Amount:     g.quantityPerGrid,
+		Amount:     amount,
 		ReduceOnly: reduceOnly,
-	}
+		ClientID:   newClientID(),
+	})
+}
+
+func (g *GridStrategy) placeOrder(req exchange.OrderRequest) {
 	order, err := g.Exchange().PlaceOrder(req)
 	if err != nil {
-		log.Error().Float64("price", price).Str("side", string(side)).Bool("ro", reduceOnly).Err(err).Msg("order failed")
+		log.Error().Float64("price", req.Price).Str("side", string(req.Side)).Bool("ro", req.ReduceOnly).Err(err).Msg("order failed")
 		return
 	}
-	g.gridMu.Lock()
-	g.orders[price] = order.ID
-	g.activeOrders[order.ID] = true
-	g.gridMu.Unlock()
-	log.Debug().Float64("price", price).Str("side", string(side)).Str("id", order.ID).Msg("order placed")
+	order.ReduceOnly = req.ReduceOnly
+	g.trackOrders([]*exchange.Order{order})
+	log.Debug().Float64("price", req.Price).Str("side", string(req.Side)).Str("id", order.ID).Msg("order placed")
+}
+
+// hasOpeningOrder reports whether a level already holds an opening order, as it
+// may after a rebuild. A second one would double the exposure of that level.
+func (g *GridStrategy) hasOpeningOrder(price float64, side exchange.OrderSide) bool {
+	g.gridMu.RLock()
+	defer g.gridMu.RUnlock()
+	for _, o := range g.activeOrders {
+		if o.price == price && o.side == side && !o.reduceOnly {
+			return true
+		}
+	}
+	return false
 }
 
 // OnTick — stop-loss, drawdown, auto-shift, AI signal reload.
@@ -1020,17 +1073,10 @@ func (g *GridStrategy) OnTick(ticker exchange.Ticker) {
 	// keeps the position open.
 
 	// ── Stop-loss check ──
-	if g.stopLossPrice > 0 {
-		if g.effectiveDir == DirLong && ticker.Last <= g.stopLossPrice {
-			log.Warn().Float64("price", ticker.Last).Float64("stop_loss", g.stopLossPrice).Msg("STOP-LOSS triggered!")
-			g.emergencyClose("stop_loss")
-			return
-		}
-		if g.effectiveDir == DirShort && ticker.Last >= g.stopLossPrice {
-			log.Warn().Float64("price", ticker.Last).Float64("stop_loss", g.stopLossPrice).Msg("STOP-LOSS triggered!")
-			g.emergencyClose("stop_loss")
-			return
-		}
+	if g.stopHit(ticker.Last) {
+		log.Warn().Float64("price", ticker.Last).Float64("stop_low", g.stopLow).Float64("stop_high", g.stopHigh).Float64("net_position", g.netPos).Msg("STOP-LOSS triggered!")
+		g.emergencyClose("stop_loss")
+		return
 	}
 
 	// ── Drawdown kill switch ──
@@ -1134,7 +1180,9 @@ func (g *GridStrategy) OnCandle(candle exchange.Candle) {
 			}
 		}
 
-		g.stopLossPrice = g.calcStopLoss()
+		g.refreshStops()
+
+		g.syncExchangeStop()
 
 		// Dynamic spacing adjustment
 		g.adjustSpacing()
@@ -1149,24 +1197,21 @@ func (g *GridStrategy) OnFill(trade exchange.Trade) {
 		return
 	}
 	g.gridMu.Lock()
-	if !g.activeOrders[trade.OrderID] {
+	filled, ok := g.activeOrders[trade.OrderID]
+	if !ok {
 		g.gridMu.Unlock()
 		return
 	}
+	filledPrice := filled.price
 	delete(g.activeOrders, trade.OrderID)
-
-	var filledPrice float64
-	for price, id := range g.orders {
-		if id == trade.OrderID {
-			filledPrice = price
-			delete(g.orders, price)
-			break
-		}
+	if g.orders[filledPrice] == trade.OrderID {
+		delete(g.orders, filledPrice)
 	}
 	g.gridMu.Unlock()
 
-	if filledPrice == 0 {
-		return
+	amount := trade.Amount
+	if amount <= 0 {
+		amount = g.quantityPerGrid
 	}
 
 	// Determine if this is an opening or closing fill
@@ -1235,11 +1280,18 @@ func (g *GridStrategy) OnFill(trade exchange.Trade) {
 		Pair:      g.pair,
 		Price:     filledPrice,
 		Side:      side,
-		Amount:    g.quantityPerGrid,
+		Amount:    amount,
 		PnL:       math.Round(g.profit*100) / 100,
-		Reason:    fmt.Sprintf("网格成交 %s %.4f @ %.2f | 本次净利: %.4f (PnL:%.4f Fee:%.4f) | 累计利润: %.2f | 第%d次", side, g.quantityPerGrid, filledPrice, netProfit, fillPnL, fillFee, g.profit, g.totalTrades),
+		Reason:    fmt.Sprintf("网格成交 %s %.4f @ %.2f | 本次净利: %.4f (PnL:%.4f Fee:%.4f) | 累计利润: %.2f | 第%d次", side, amount, filledPrice, netProfit, fillPnL, fillFee, g.profit, g.totalTrades),
 		Direction: string(g.effectiveDir),
 	})
+
+	// The position changed, so the stop on the exchange may have to as well
+	if err := g.refreshPosition(); err != nil {
+		log.Warn().Err(err).Msg("Position refresh after fill failed, will retry")
+	} else {
+		g.syncExchangeStop()
+	}
 
 	// Persist state after each fill
 	if err := g.saveState(); err != nil {
@@ -1269,7 +1321,7 @@ func (g *GridStrategy) handleLongFill(trade exchange.Trade, filledPrice float64)
 	if trade.Side == exchange.Buy {
 		sellPrice := g.findNextLevelUp(filledPrice)
 		if sellPrice > 0 {
-			g.placeOrderAt(sellPrice, exchange.Sell, true)
+			g.placeOrderAt(sellPrice, exchange.Sell, true, trade.Amount)
 			log.Info().
 				Float64("buy", filledPrice).
 				Float64("sell_close", sellPrice).
@@ -1277,8 +1329,8 @@ func (g *GridStrategy) handleLongFill(trade exchange.Trade, filledPrice float64)
 		}
 	} else {
 		buyPrice := g.findNextLevelDown(filledPrice)
-		if buyPrice > 0 {
-			g.placeOrderAt(buyPrice, exchange.Buy, false)
+		if buyPrice > 0 && !g.hasOpeningOrder(buyPrice, exchange.Buy) {
+			g.placeOrderAt(buyPrice, exchange.Buy, false, 0)
 			log.Info().
 				Float64("sell_close", filledPrice).
 				Float64("new_buy", buyPrice).
@@ -1291,7 +1343,7 @@ func (g *GridStrategy) handleShortFill(trade exchange.Trade, filledPrice float64
 	if trade.Side == exchange.Sell {
 		buyPrice := g.findNextLevelDown(filledPrice)
 		if buyPrice > 0 {
-			g.placeOrderAt(buyPrice, exchange.Buy, true)
+			g.placeOrderAt(buyPrice, exchange.Buy, true, trade.Amount)
 			log.Info().
 				Float64("sell", filledPrice).
 				Float64("buy_close", buyPrice).
@@ -1299,8 +1351,8 @@ func (g *GridStrategy) handleShortFill(trade exchange.Trade, filledPrice float64
 		}
 	} else {
 		sellPrice := g.findNextLevelUp(filledPrice)
-		if sellPrice > 0 {
-			g.placeOrderAt(sellPrice, exchange.Sell, false)
+		if sellPrice > 0 && !g.hasOpeningOrder(sellPrice, exchange.Sell) {
+			g.placeOrderAt(sellPrice, exchange.Sell, false, 0)
 			log.Info().
 				Float64("buy_close", filledPrice).
 				Float64("new_sell", sellPrice).
@@ -1331,7 +1383,7 @@ func (g *GridStrategy) handleBothFill(trade exchange.Trade, filledPrice float64)
 	if occupied {
 		return
 	}
-	g.placeOrderAt(price, side, false)
+	g.placeOrderAt(price, side, false, 0)
 	log.Info().
 		Float64("filled", filledPrice).
 		Str("next_side", string(side)).
@@ -1354,8 +1406,8 @@ func (g *GridStrategy) adjacentLevel(price float64, step int) float64 {
 	return 0
 }
 
-// cancelAllOrders cancels and forgets every tracked order, returning how many
-// were cancelled.
+// cancelAllOrders cancels every tracked order, returning how many were
+// cancelled. Failures are kept as orphans and retried by the maintenance loop.
 func (g *GridStrategy) cancelAllOrders() int {
 	g.gridMu.Lock()
 	ids := make([]string, 0, len(g.activeOrders))
@@ -1363,13 +1415,14 @@ func (g *GridStrategy) cancelAllOrders() int {
 		ids = append(ids, id)
 	}
 	g.orders = make(map[float64]string)
-	g.activeOrders = make(map[string]bool)
+	g.activeOrders = make(map[string]gridOrder)
 	g.gridMu.Unlock()
 
 	cancelled := 0
 	for _, id := range ids {
 		if err := g.Exchange().CancelOrder(g.pair, id); err != nil {
-			log.Error().Str("id", id).Err(err).Msg("cancel failed")
+			log.Error().Str("id", id).Err(err).Msg("cancel failed, will retry")
+			g.orphans[id] = true
 		} else {
 			cancelled++
 		}
@@ -1392,26 +1445,22 @@ func (g *GridStrategy) resumeGrid() {
 	log.Info().Msg("Grid RESUMED")
 }
 
-func (g *GridStrategy) emergencyClose(reason string) {
+func (g *GridStrategy) emergencyClose(reason string) error {
 	g.stopped = true
 	g.cancelAllOrders()
 
-	if g.isSwap {
-		var err error
-		for attempt := 1; attempt <= 3; attempt++ {
-			if err = g.closeAllPositions(); err == nil {
-				break
-			}
-			log.Error().Err(err).Int("attempt", attempt).Msg("Emergency close failed")
-			time.Sleep(time.Duration(attempt) * emergencyRetryDelay)
+	defer func() {
+		if err := g.saveState(); err != nil {
+			log.Warn().Err(err).Msg("Failed to save grid state after emergency close")
 		}
-		if err != nil {
-			g.notify("emergency_failed", GridNotification{
-				Type:   "emergency_failed",
-				Pair:   g.pair,
-				Reason: fmt.Sprintf("🚨 紧急平仓失败，仓位可能仍未平，请立即人工处理: %v", err),
-			})
-		}
+	}()
+	if err := g.flatten(); err != nil {
+		g.notify("emergency_failed", GridNotification{
+			Type:   "emergency_failed",
+			Pair:   g.pair,
+			Reason: fmt.Sprintf("🚨 紧急平仓失败 (%s)，仓位可能仍未平，程序会每30秒重试，请人工确认: %v", reason, err),
+		})
+		return err
 	}
 
 	g.notify("emergency", GridNotification{
@@ -1426,6 +1475,7 @@ func (g *GridStrategy) emergencyClose(reason string) {
 		Float64("total_profit", g.profit).
 		Int("total_trades", g.totalTrades).
 		Msg("EMERGENCY CLOSE executed")
+	return nil
 }
 
 // closeAllPositions market-closes every position on the pair. It re-reads
@@ -1546,25 +1596,6 @@ func (g *GridStrategy) calcQuantityPerGrid() float64 {
 	return qty
 }
 
-// calcStopLoss returns direction-aware stop-loss price.
-// Short: SL above grid (price rises = loss). Long: SL below grid (price drops = loss).
-func (g *GridStrategy) calcStopLoss() float64 {
-	if g.currentATR <= 0 {
-		return 0
-	}
-	switch g.effectiveDir {
-	case DirShort:
-		// Short position loses when price rises → SL above highPrice
-		return math.Round((g.highPrice+g.currentATR*1.5)*100) / 100
-	case DirLong:
-		// Long position loses when price drops → SL below lowPrice
-		return math.Round((g.lowPrice-g.currentATR*1.5)*100) / 100
-	default:
-		// Both/neutral: use lower side as default risk boundary
-		return math.Round((g.lowPrice-g.currentATR*1.5)*100) / 100
-	}
-}
-
 func (g *GridStrategy) rebuildGrid(reason string) error {
 	// Never put orders back after an emergency close, pause or shutdown.
 	if !g.running() {
@@ -1628,7 +1659,11 @@ func (g *GridStrategy) rebuildGrid(reason string) error {
 		log.Warn().Err(err).Msg("Range refresh failed, using previous value")
 	}
 
-	g.stopLossPrice = g.calcStopLoss()
+	if err := g.refreshPosition(); err != nil {
+		log.Warn().Err(err).Msg("Position refresh failed, using previous value")
+	}
+	g.refreshStops()
+	g.syncExchangeStop()
 
 	// Recalculate quantity per grid if dynamic sizing enabled
 	if g.dynamicSizing {
@@ -1653,6 +1688,9 @@ func (g *GridStrategy) rebuildGrid(reason string) error {
 		return err
 	}
 
+	if err := g.saveState(); err != nil {
+		log.Warn().Err(err).Msg("Failed to save grid state after rebuild")
+	}
 	log.Info().Int("cancelled", cancelled).Int("rebuilds", g.rebuildCount).Msg("Grid rebuilt")
 	return nil
 }
@@ -1668,6 +1706,20 @@ func (g *GridStrategy) stop() {
 		close(g.aiPollStop)
 	}
 	g.cancelAllOrders()
+	for i := 0; i < 3 && len(g.orphans) > 0; i++ {
+		time.Sleep(emergencyRetryDelay)
+		g.sweepOrphans()
+	}
+	if len(g.orphans) > 0 {
+		log.Error().Int("orders", len(g.orphans)).Msg("Orders may still be live on the exchange, cancel them by hand")
+	}
+	// The exchange stop stays: it protects a position held while the bot is off
+	if g.netPos != 0 && !g.stopped {
+		log.Warn().Float64("net_position", g.netPos).Bool("exchange_stop", g.exStop != nil && g.exStop.price > 0).Msg("Stopping with an open position")
+	}
+	if err := g.saveState(); err != nil {
+		log.Warn().Err(err).Msg("Failed to save grid state on stop")
+	}
 	g.BaseStrategy.Stop()
 	log.Info().
 		Float64("profit", math.Round(g.profit*100)/100).
@@ -1941,136 +1993,6 @@ func (g *GridStrategy) adjustSpacing() {
 		g.spacingPct = newSpacing
 		_ = g.rebuildGrid("dynamic_spacing")
 	}
-}
-
-// ── State Persistence ──
-
-// SaveState persists current grid state to a JSON file for crash recovery.
-func (g *GridStrategy) SaveState() error {
-	g.opMu.Lock()
-	defer g.opMu.Unlock()
-	return g.saveState()
-}
-
-func (g *GridStrategy) saveState() error {
-	g.gridMu.RLock()
-	defer g.gridMu.RUnlock()
-
-	type GridState struct {
-		Pair          string             `json:"pair"`
-		HighPrice     float64            `json:"high_price"`
-		LowPrice      float64            `json:"low_price"`
-		SpacingPct    float64            `json:"spacing_pct"`
-		EffectiveDir  string             `json:"effective_dir"`
-		Orders        map[string]string  `json:"orders"`
-		ActiveOrders  map[string]bool    `json:"active_orders"`
-		Profit        float64            `json:"profit"`
-		TotalTrades   int                `json:"total_trades"`
-		StopLossPrice float64            `json:"stop_loss_price"`
-		CurrentATR    float64            `json:"current_atr"`
-		StartEquity   float64            `json:"start_equity"`
-		StartTime     time.Time          `json:"start_time"`
-		RebuildCount  int                `json:"rebuild_count"`
-	}
-
-	// Convert float64 keys to string for JSON compatibility
-	ordersStr := make(map[string]string, len(g.orders))
-	for k, v := range g.orders {
-		ordersStr[fmt.Sprintf("%.2f", k)] = v
-	}
-
-	state := GridState{
-		Pair:          g.pair,
-		HighPrice:     g.highPrice,
-		LowPrice:      g.lowPrice,
-		SpacingPct:    g.spacingPct,
-		EffectiveDir:  string(g.effectiveDir),
-		Orders:        ordersStr,
-		ActiveOrders:  g.activeOrders,
-		Profit:        g.profit,
-		TotalTrades:   g.totalTrades,
-		StopLossPrice: g.stopLossPrice,
-		CurrentATR:    g.currentATR,
-		StartEquity:   g.startEquity,
-		StartTime:     g.startTime,
-		RebuildCount:  g.rebuildCount,
-	}
-
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(g.statePath, data, 0644)
-}
-
-// LoadState restores grid state from saved JSON file.
-func (g *GridStrategy) LoadState() error {
-	g.opMu.Lock()
-	defer g.opMu.Unlock()
-	data, err := os.ReadFile(g.statePath)
-	if err != nil {
-		return err
-	}
-
-	var state struct {
-		Pair          string             `json:"pair"`
-		HighPrice     float64            `json:"high_price"`
-		LowPrice      float64            `json:"low_price"`
-		SpacingPct    float64            `json:"spacing_pct"`
-		EffectiveDir  string             `json:"effective_dir"`
-		Orders        map[string]string  `json:"orders"`
-		ActiveOrders  map[string]bool    `json:"active_orders"`
-		Profit        float64            `json:"profit"`
-		TotalTrades   int                `json:"total_trades"`
-		StopLossPrice float64            `json:"stop_loss_price"`
-		CurrentATR    float64            `json:"current_atr"`
-		StartEquity   float64            `json:"start_equity"`
-		StartTime     time.Time          `json:"start_time"`
-		RebuildCount  int                `json:"rebuild_count"`
-	}
-
-	if err := json.Unmarshal(data, &state); err != nil {
-		return err
-	}
-
-	g.pair = state.Pair
-	g.highPrice = state.HighPrice
-	g.lowPrice = state.LowPrice
-	g.spacingPct = state.SpacingPct
-	g.effectiveDir = Direction(state.EffectiveDir)
-	g.profit = state.Profit
-	g.totalTrades = state.TotalTrades
-	g.stopLossPrice = state.StopLossPrice
-	g.currentATR = state.CurrentATR
-	g.startEquity = state.StartEquity
-	g.startTime = state.StartTime
-	g.rebuildCount = state.RebuildCount
-
-	// Rebuild order mappings from live exchange orders instead of stale IDs
-	g.gridMu.Lock()
-	defer g.gridMu.Unlock()
-	g.orders = make(map[float64]string)
-	g.activeOrders = make(map[string]bool)
-
-	liveOrders, err := g.Exchange().GetOpenOrders(g.pair)
-	if err != nil {
-		log.Warn().Err(err).Msg("LoadState: failed to get live orders, will rebuild grid")
-		return nil // grid will rebuild on next tick
-	}
-
-	for _, o := range liveOrders {
-		g.orders[o.Price] = o.ID
-		g.activeOrders[o.ID] = true
-	}
-
-	log.Info().
-		Str("pair", g.pair).
-		Float64("profit", g.profit).
-		Int("trades", g.totalTrades).
-		Int("live_orders", len(liveOrders)).
-		Msg("Grid state restored, order mappings rebuilt from live orders")
-
-	return nil
 }
 
 // ── Helpers ──

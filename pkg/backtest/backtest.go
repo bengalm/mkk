@@ -84,7 +84,9 @@ func (e *Engine) Run(candles []exchange.Candle, s strategy.Strategy) *Result {
 	}
 
 	ex := &mockExchange{last: candles[0].Close}
-	config := map[string]interface{}{}
+	config := map[string]interface{}{
+		"state_path": "", // never touch the live grid's state file
+	}
 	if candles[0].Pair != "" {
 		config["pair"] = candles[0].Pair // strategies ignore other pairs
 	}

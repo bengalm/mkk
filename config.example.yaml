@@ -34,6 +34,8 @@ strategy:
       direction: "auto"       # auto, both, long, short
       auto_range: true        # false = use high_price / low_price
       max_drawdown_pct: 0.10  # fraction, 0.10 = 10%
+      stop_anchor: true       # stop-loss only tightens while a position is open
+      exchange_stop: true     # keep the stop-loss on OKX too (works while the bot is down)
       max_runtime_hours: 168  # closes the grid AND its position when reached; 0 = no limit
     dca:
       pair: "BTC-USDT"

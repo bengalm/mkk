@@ -109,6 +109,7 @@ func (g *GridStrategy) refreshPosition() error {
 	ended := g.netPos != 0 && net*g.netPos <= 0
 	g.netPos, g.entryPrice = net, entry
 	if ended {
+		g.vanished = net == 0
 		// Closed or flipped: the old anchor belonged to a position that is gone
 		g.stopLow, g.stopHigh = 0, 0
 		g.refreshStops()
@@ -195,17 +196,28 @@ func (g *GridStrategy) maintain() {
 	if g.stopped {
 		return
 	}
-	held := g.netPos
 	if err := g.refreshPosition(); err != nil {
 		log.Warn().Err(err).Msg("Position refresh failed")
 		return
 	}
-	if held != 0 && g.netPos == 0 && g.exchangeStopFired() {
-		log.Warn().Msg("Position was closed by the exchange stop-loss, halting grid")
-		_ = g.emergencyClose("exchange_stop_loss")
+	if g.haltIfStopFired() {
 		return
 	}
 	g.syncExchangeStop()
+}
+
+// haltIfStopFired ends the grid when the exchange stop closed its position.
+func (g *GridStrategy) haltIfStopFired() bool {
+	if !g.vanished {
+		return false
+	}
+	g.vanished = false
+	if !g.exchangeStopFired() {
+		return false
+	}
+	log.Warn().Msg("Position was closed by the exchange stop-loss, halting grid")
+	_ = g.emergencyClose("exchange_stop_loss")
+	return true
 }
 
 // exchangeStopFired reports, for a position that just disappeared, whether the
@@ -389,6 +401,14 @@ type gridState struct {
 	StartEquity   float64           `json:"start_equity"`
 	StartTime     time.Time         `json:"start_time"`
 	RebuildCount  int               `json:"rebuild_count"`
+	Ledger        *ledger           `json:"ledger,omitempty"`
+}
+
+// ledger holds the reference points of the loss limit. Files of older versions
+// lack it; the limit then counts from the start.
+type ledger struct {
+	Adopted  float64 `json:"adopted"`
+	LossBase float64 `json:"loss_base"`
 }
 
 // SaveState persists current grid state to a JSON file for crash recovery.
@@ -416,7 +436,7 @@ func (g *GridStrategy) saveState() error {
 		Profit: g.profit, TotalTrades: g.totalTrades, NetPosition: g.netPos,
 		StopLossPrice: g.stopLossPrice, StopLow: g.stopLow, StopHigh: g.stopHigh,
 		CurrentATR: g.currentATR, StartEquity: g.startEquity, StartTime: g.startTime,
-		RebuildCount: g.rebuildCount,
+		RebuildCount: g.rebuildCount, Ledger: &ledger{Adopted: g.adopted, LossBase: g.lossBase},
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -429,8 +449,8 @@ func (g *GridStrategy) saveState() error {
 	return os.Rename(tmp, g.statePath)
 }
 
-// restoreState resumes the statistics, the equity baseline of the drawdown
-// check, and the stop levels of a position that is still open. Orders are not
+// restoreState resumes the statistics, the reference points of the loss limit,
+// and the stop levels of a position that is still open. Orders are not
 // restored: the grid is rebuilt around the current price. The run-time limit
 // counts from this start, or a restart after a long run would close at once.
 func (g *GridStrategy) restoreState() {
@@ -457,6 +477,10 @@ func (g *GridStrategy) restoreState() {
 	g.profit = st.Profit
 	g.totalTrades = st.TotalTrades
 	g.rebuildCount = st.RebuildCount
+	g.ledgerSince = st.SavedAt
+	if st.Ledger != nil {
+		g.adopted, g.lossBase, g.ledgerResumed = st.Ledger.Adopted, st.Ledger.LossBase, true
+	}
 	if st.StartEquity > 0 {
 		g.startEquity = st.StartEquity
 	}

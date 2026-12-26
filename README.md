@@ -115,6 +115,7 @@ func init() {
 | `GET /api/grids` | All grids with their stats |
 | `GET /api/grids/candidates` | Pairs that can be started |
 | `POST /api/grids/start` | Start a grid (needs `server.token`) |
+| `POST /api/grids/update` | Preview or change amount and loss limit (needs `server.token`) |
 | `POST /api/grids/stop` | Stop a grid (needs `server.token`) |
 | `GET /api/candles?pair=BTC-USDT&timeframe=1h` | Candle data |
 | `GET /` | Web dashboard |
@@ -147,14 +148,40 @@ where more grids can be started and stopped while it runs.
   used while the ranking is unavailable.
 - **Size**: margin × leverage is spread evenly over the levels, using the
   contract size of the pair. All grids together may use at most 90% of equity.
-  The `config.yaml` grid counts only if it sets `margin_usdt`.
+  Without `margin_usdt`, the amount of the `config.yaml` grid is estimated from
+  `quantity_per_grid`.
 - **Stopping**: either close the position at market, or keep it with only the
   stop-loss on OKX. Stopping the `config.yaml` pair here also keeps it off after
   a restart; start it again on the dashboard.
 - **Restart**: running grids resume (`grids.json`, next to the binary). A
   dashboard grid that was stopped out stays off until you start it again.
-- **Drawdown** is measured on the whole account, so a large loss on one pair can
-  end all grids.
+- **Loss limit**: each grid has its own, as a percentage of the amount put into it.
+  It counts realized profit after fees plus unrealized profit of that pair, from
+  the moment the grid was started, and closes only that grid. Funding fees are not
+  included. `risk.max_drawdown_pct` still watches the whole account and closes
+  **all** grids; raise it if it should only be a last resort.
+- **Amount**: for grids with an amount in USDT, the position is kept within
+  margin × leverage. At that limit only orders that reduce it are placed.
+
+#### Changing the amount of a running grid
+
+"改金额" shows the effect first and changes nothing until you confirm. Prices of
+the orders stay, only their size changes. Other settings need a stop and a new
+start.
+
+| Case | What happens |
+|------|--------------|
+| More | Checked against the available balance and the 90% limit, then orders are re-placed larger. |
+| Less, position fits | Orders are re-placed smaller, the position is not touched. |
+| Less, position too large | You choose: keep it and only place orders that reduce it, or close the excess at market now. |
+| Loss already above the new limit | Refused, unless you choose to count the loss from now on. |
+| Too small for the pair's minimum order | Refused, with the amount needed. |
+| An order cannot be cancelled | It keeps its old size, so no level is ordered twice. |
+
+Changing the grid from `config.yaml` this way moves it to `grids.json`: later edits
+to its section in `config.yaml` no longer apply to that pair until you remove its
+entry from `grids.json`.
+
 - **AI signal**: `ai_signal.json` applies to the `config.yaml` pair only. Others
   read `ai_signal_<PAIR>.json` next to the binary if it exists, and otherwise use
   the built-in trend detection.
@@ -169,10 +196,10 @@ where more grids can be started and stopped while it runs.
 |------|-----------|
 | Price stop-loss | Follows the net position in every direction mode: below the range for a long, above it for a short. While a position is open it only tightens (`stop_anchor`). |
 | Stop-loss on OKX | The same level is kept on the exchange as a market order that closes the whole position, so it works while the bot is down (`exchange_stop`). If it cannot be placed you are notified and it is retried every 30 s. |
-| Drawdown / run time | `max_drawdown_pct`, `max_runtime_hours`: cancel all orders and close the position. Run time counts from each start. |
+| Loss limit / run time | `max_loss_pct`, `max_runtime_hours`: cancel all orders and close the position. Run time counts from each start. |
 | Failed cancel or close | Retried every 30 s. |
 | Precision | Prices and sizes follow the tick and lot size OKX publishes for the pair. |
-| Restart | Profit, trade count, drawdown baseline and stop levels are resumed from `grid_state.json` (`grid_state_<PAIR>.json` for other pairs) next to the binary. Not resumed after an emergency close or when older than 7 days. Orders left by a crash are cancelled; orders you placed by hand are kept. |
+| Restart | Profit, trade count, loss count and stop levels are resumed from `grid_state.json` (`grid_state_<PAIR>.json` for other pairs) next to the binary. Not resumed after an emergency close or when older than 7 days. Orders left by a crash are cancelled; orders you placed by hand are kept. |
 
 A normal shutdown cancels the grid's orders but **keeps the position**, protected
 by the stop-loss on OKX. When upgrading from a version without this section, stop

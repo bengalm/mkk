@@ -74,6 +74,7 @@ const breakoutCheckInterval = 10 * time.Second
 // gridOrder is a live order. Its price is kept here because a closing and an
 // opening order can share a level.
 type gridOrder struct {
+	amount     float64
 	price      float64
 	side       exchange.OrderSide
 	reduceOnly bool
@@ -159,11 +160,23 @@ type GridStrategy struct {
 	// Trading rules of the pair, and the USDT put into it (0 = use quantityPerGrid)
 	inst       exchange.Instrument
 	marginUSDT float64
+	maxPosition float64 // contracts allowed by marginUSDT
+
+	// Loss limit of this grid alone, see capital.go
+	maxLossPct    float64 // % of the invested amount, 0 = off
+	lastPrice     float64
+	adopted       float64   // unrealized PnL a position had when it was taken over
+	lossBase      float64   // pnl the loss is counted from
+	lossCheckedAt time.Time
+	ledgerSince   time.Time // older fills are already in profit
+	ledgerResumed bool
+
 	stateReady bool // the previous state was read, so it may be overwritten
 
 	// Net position, long positive
 	netPos     float64
 	entryPrice float64
+	vanished   bool // the position just went to zero, see haltIfStopFired
 
 	// Drawdown kill switch
 	maxDrawdownPct float64
@@ -253,6 +266,7 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	g.stopAnchor = strategy.GetBoolParam(config, "stop_anchor", true)
 	g.exchangeStop = strategy.GetBoolParam(config, "exchange_stop", true)
 	g.maxDrawdownPct = strategy.GetFloatParam(config, "max_drawdown_pct", 0.10)
+	g.maxLossPct = strategy.GetFloatParam(config, "max_loss_pct", g.maxDrawdownPct*100)
 
 	// Volatility filter
 	g.volatilityFilter = strategy.GetBoolParam(config, "volatility_filter", true)
@@ -272,6 +286,7 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	g.aiPollStop = make(chan struct{})
 	g.gridPrices = make([]float64, 0)
 	g.startTime = time.Now()
+	g.ledgerSince = g.startTime
 
 	// Set leverage
 	if g.isSwap {
@@ -296,11 +311,9 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	}
 
 	if g.marginUSDT > 0 {
-		qty, err := g.sizeFromMargin()
-		if err != nil {
+		if err := g.applyMargin(); err != nil {
 			return err
 		}
-		g.quantityPerGrid = qty
 	} else if g.dynamicSizing { // based on available balance
 		g.quantityPerGrid = g.calcQuantityPerGrid()
 		log.Info().Float64("qty_per_grid", g.quantityPerGrid).Msg("Dynamic sizing enabled")
@@ -316,6 +329,8 @@ func (g *GridStrategy) Init(config map[string]interface{}, ex exchange.Exchange,
 	if err := g.calculateRange(); err != nil {
 		return fmt.Errorf("calculate range: %w", err)
 	}
+
+	g.startLedger(strategy.GetBoolParam(config, "reset_loss", false))
 
 	// Stop-loss
 	g.refreshStops()
@@ -987,6 +1002,10 @@ func (g *GridStrategy) placeGridOrders() error {
 		}
 	}
 
+	return g.placeOrders(g.limitExposure(batchReqs, ticker.Last))
+}
+
+func (g *GridStrategy) placeOrders(batchReqs []exchange.OrderRequest) error {
 	if len(batchReqs) == 0 {
 		log.Info().Msg("No grid orders to place")
 		return nil
@@ -1012,7 +1031,7 @@ func (g *GridStrategy) trackOrders(orders []*exchange.Order) {
 	defer g.gridMu.Unlock()
 	for _, order := range orders {
 		g.orders[order.Price] = order.ID
-		g.activeOrders[order.ID] = gridOrder{price: order.Price, side: order.Side, reduceOnly: order.ReduceOnly}
+		g.activeOrders[order.ID] = gridOrder{amount: order.Amount, price: order.Price, side: order.Side, reduceOnly: order.ReduceOnly}
 	}
 }
 
@@ -1044,6 +1063,10 @@ func (g *GridStrategy) placeMissingOrders(reqs []exchange.OrderRequest) error {
 func (g *GridStrategy) placeOrderAt(price float64, side exchange.OrderSide, reduceOnly bool, amount float64) {
 	if amount <= 0 {
 		amount = g.quantityPerGrid
+	}
+	if !reduceOnly && amount > g.room(side) {
+		log.Info().Float64("price", price).Str("side", string(side)).Msg("Order skipped: position is at the limit for the invested amount")
+		return
 	}
 	g.placeOrder(exchange.OrderRequest{
 		Pair:       g.pair,
@@ -1088,6 +1111,10 @@ func (g *GridStrategy) OnTick(ticker exchange.Ticker) {
 		return
 	}
 
+	if ticker.Last > 0 {
+		g.lastPrice = ticker.Last
+	}
+
 	// Risk checks run even while paused: a volatility pause cancels orders but
 	// keeps the position open.
 
@@ -1098,22 +1125,16 @@ func (g *GridStrategy) OnTick(ticker exchange.Ticker) {
 		return
 	}
 
-	// ── Drawdown kill switch ──
-	if g.startEquity <= 0 { // balance was unavailable at start
-		g.startEquity = g.getEquityCached()
-	}
-	if g.maxDrawdownPct > 0 && g.startEquity > 0 {
-		equity := g.getEquityCached()
-		drawdown := (g.startEquity - equity) / g.startEquity
-		if drawdown >= g.maxDrawdownPct {
-			log.Warn().
-				Float64("drawdown_pct", drawdown*100).
-				Float64("equity", equity).
-				Float64("start", g.startEquity).
-				Msg("MAX DRAWDOWN reached!")
-			g.emergencyClose("max_drawdown")
+	// ── Loss limit ──
+	if g.isSwap {
+		if g.lossLimitHit() {
+			log.Warn().Float64("loss", g.loss()).Float64("capital", g.capital()).Float64("max_loss_pct", g.maxLossPct).Msg("LOSS LIMIT reached!")
+			g.emergencyClose(fmt.Sprintf("亏损 %.2f USDT，达到本网格上限（投入 %.2f 的 %.4g%%）", g.loss(), g.capital(), g.maxLossPct))
 			return
 		}
+	} else if g.accountDrawdownHit() {
+		g.emergencyClose("max_drawdown")
+		return
 	}
 
 	// ── Max runtime ──
@@ -1215,13 +1236,14 @@ func (g *GridStrategy) OnCandle(candle exchange.Candle) {
 func (g *GridStrategy) OnFill(trade exchange.Trade) {
 	g.opMu.Lock()
 	defer g.opMu.Unlock()
-	if !g.running() {
+	if !g.IsActive() {
 		return
 	}
 	g.gridMu.Lock()
 	filled, ok := g.activeOrders[trade.OrderID]
-	if !ok {
+	if !ok || !g.running() {
 		g.gridMu.Unlock()
+		g.recordUntracked(trade)
 		return
 	}
 	filledPrice := filled.price
@@ -1234,6 +1256,16 @@ func (g *GridStrategy) OnFill(trade exchange.Trade) {
 	amount := trade.Amount
 	if amount <= 0 {
 		amount = g.quantityPerGrid
+	}
+
+	// The position decides how much may be ordered next
+	if err := g.refreshPosition(); err != nil {
+		log.Warn().Err(err).Msg("Position refresh after fill failed, will retry")
+		if trade.Side == exchange.Sell {
+			g.netPos -= amount
+		} else {
+			g.netPos += amount
+		}
 	}
 
 	// Determine if this is an opening or closing fill
@@ -1309,11 +1341,7 @@ func (g *GridStrategy) OnFill(trade exchange.Trade) {
 	})
 
 	// The position changed, so the stop on the exchange may have to as well
-	if err := g.refreshPosition(); err != nil {
-		log.Warn().Err(err).Msg("Position refresh after fill failed, will retry")
-	} else {
-		g.syncExchangeStop()
-	}
+	g.syncExchangeStop()
 
 	// Persist state after each fill
 	if err := g.saveState(); err != nil {
@@ -1685,10 +1713,8 @@ func (g *GridStrategy) rebuildGrid(reason string) error {
 
 	// Recalculate quantity per grid if it depends on the price
 	if g.marginUSDT > 0 {
-		if qty, err := g.sizeFromMargin(); err != nil {
+		if err := g.applyMargin(); err != nil {
 			log.Warn().Err(err).Msg("Resizing failed, keeping the previous quantity")
-		} else {
-			g.quantityPerGrid = qty
 		}
 	} else if g.dynamicSizing {
 		oldQty := g.quantityPerGrid
@@ -1810,6 +1836,13 @@ func (g *GridStrategy) Stats() map[string]interface{} {
 		"low":             g.lowPrice,
 		"stop_loss":       g.stopLossPrice,
 		"levels":          len(g.gridPrices),
+		"capital":         math.Round(g.capital()*100) / 100,
+		"pnl":             math.Round(g.pnl()*100) / 100,
+		"unrealized":      math.Round(g.unrealized()*100) / 100,
+		"loss":            math.Round(g.loss()*100) / 100,
+		"loss_limit":      math.Round(g.capital()*g.maxLossPct) / 100,
+		"max_loss_pct":    g.maxLossPct,
+		"max_position":    g.maxPosition,
 		"grid_prices":     append([]float64(nil), g.gridPrices...),
 		"price_decimals":  decimals(g.inst.TickSize),
 		"quantity":        g.quantityPerGrid,
@@ -2232,4 +2265,21 @@ func sliceAvg(s []float64) float64 {
 		sum += v
 	}
 	return sum / float64(len(s))
+}
+
+// accountDrawdownHit is the check for spot grids, whose own profit is not
+// tracked: the loss of the whole USDT balance since the start.
+func (g *GridStrategy) accountDrawdownHit() bool {
+	if g.startEquity <= 0 { // balance was unavailable at start
+		g.startEquity = g.getEquityCached()
+	}
+	if g.maxDrawdownPct <= 0 || g.startEquity <= 0 {
+		return false
+	}
+	drawdown := (g.startEquity - g.getEquityCached()) / g.startEquity
+	if drawdown < g.maxDrawdownPct {
+		return false
+	}
+	log.Warn().Float64("drawdown_pct", drawdown*100).Float64("start", g.startEquity).Msg("MAX DRAWDOWN reached!")
+	return true
 }

@@ -187,7 +187,7 @@ func session(t *testing.T, ex *fakeExchange, dir string, cfg map[string]interfac
 }
 
 func settings(pair string) Settings {
-	return Settings{Pair: pair, Direction: "both", MarginUSDT: 100, Leverage: 3, SpacingPct: 0.5, Levels: 10}
+	return Settings{Pair: pair, Direction: "both", MarginUSDT: 100, Leverage: 3, SpacingPct: 0.5, Levels: 10, MaxLossPct: 20}
 }
 
 func status(m *Manager, pair string) string {
@@ -334,6 +334,7 @@ func TestStartRejects(t *testing.T) {
 		"above balance": func(s *Settings) { s.MarginUSDT = 5000 },
 		"above share":   func(s *Settings) { s.MarginUSDT = 950 },
 		"leverage":      func(s *Settings) { s.Leverage = 100 },
+		"loss limit":    func(s *Settings) { s.MaxLossPct = 0 },
 		"spacing":       func(s *Settings) { s.SpacingPct = 0 },
 		"direction":     func(s *Settings) { s.Direction = "up" },
 	} {
@@ -375,5 +376,59 @@ func TestCandidatesSkipStablecoinsAndUnlisted(t *testing.T) {
 	}
 	if len(list) != 3 || list[0].Pair != btc || list[1].Pair != doge || list[2].Pair != sol {
 		t.Fatalf("got %+v", list)
+	}
+}
+
+func TestUpdate(t *testing.T) {
+	ex, dir := newFake(), t.TempDir()
+	cfg := map[string]interface{}{"pair": sol, "direction": "both", "quantity_per_grid": 0.5}
+	m, e := session(t, ex, dir, cfg)
+	if err := m.Start(settings(doge), false); err != nil {
+		t.Fatal(err)
+	}
+	before := ex.orders(doge)
+	change := Change{Pair: doge, MarginUSDT: 200, MaxLossPct: 10, Preview: true}
+	if p, err := m.Update(change); err != nil || p.NewQuantity <= p.OldQuantity {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if after := ex.orders(doge); after[0].Amount != before[0].Amount {
+		t.Fatal("preview changed orders")
+	}
+	change.Preview = false
+	if _, err := m.Update(change); err != nil {
+		t.Fatal(err)
+	}
+	change.MarginUSDT = 880 // together with SOL above 90%
+	if _, err := m.Update(change); err == nil {
+		t.Fatal("limit across grids ignored")
+	}
+	// The config.yaml grid becomes a managed one
+	if _, err := m.Update(Change{Pair: sol, MarginUSDT: 80, MaxLossPct: 12}); err != nil {
+		t.Fatal(err)
+	}
+	e.Stop()
+	m, _ = session(t, ex, dir, cfg)
+	for _, v := range m.List() {
+		want := map[string]float64{sol: 80, doge: 200}[v.Pair]
+		if v.MarginUSDT != want || v.FromConfig || v.Status != "running" {
+			t.Fatalf("after restart: %+v", v)
+		}
+	}
+}
+
+func TestLossLimitIsPerGrid(t *testing.T) {
+	ex := newFake()
+	m, _ := session(t, ex, t.TempDir(), nil)
+	for _, p := range []string{sol, doge} {
+		if err := m.Start(settings(p), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 20% of 100 USDT, booked on DOGE only
+	ex.onFill(exchange.Trade{ID: "x", OrderID: "x", Pair: doge, PnL: -21, Timestamp: time.Now().Add(time.Second)})
+	eventually(t, "loss limit", func() bool { ex.move(doge, 0.05); return status(m, doge) == "halted" })
+	ex.move(sol, 60)
+	if status(m, sol) != "running" || len(ex.orders(sol)) == 0 {
+		t.Fatal("the other grid was affected")
 	}
 }

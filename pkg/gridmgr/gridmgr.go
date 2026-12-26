@@ -39,6 +39,7 @@ type Settings struct {
 	Leverage   int     `json:"leverage"`
 	SpacingPct float64 `json:"spacing_pct"`
 	Levels     int     `json:"levels"`
+	MaxLossPct float64 `json:"max_loss_pct"` // % of MarginUSDT at which this grid closes
 }
 
 func (s Settings) validate() error {
@@ -50,6 +51,9 @@ func (s Settings) validate() error {
 	// Written so that NaN fails too
 	if !(s.MarginUSDT > 0 && s.MarginUSDT <= 1e7) {
 		return errors.New("投入金额必须大于 0")
+	}
+	if !(s.MaxLossPct >= 1 && s.MaxLossPct <= 100) {
+		return errors.New("亏损上限必须在投入的 1% 到 100% 之间")
 	}
 	if s.Leverage < 1 || s.Leverage > 20 {
 		return errors.New("杠杆必须在 1 到 20 之间")
@@ -181,6 +185,9 @@ func (m *Manager) load() error {
 	defer m.mu.Unlock()
 	m.configOff = st.ConfigOff
 	for _, g := range st.Grids {
+		if g.MaxLossPct == 0 { // saved by an older version
+			g.MaxLossPct = m.configSettings().MaxLossPct
+		}
 		m.slots[g.Pair] = &slot{set: g.Settings, halted: g.Halted}
 	}
 	if p := m.configPair; p != "" && m.slots[p] == nil && m.configOff != p {
@@ -221,6 +228,7 @@ func (m *Manager) configSettings() Settings {
 		Leverage:   strategy.GetIntParam(c, "leverage", 3),
 		SpacingPct: strategy.GetFloatParam(c, "spacing_pct", 1.5),
 		Levels:     strategy.GetIntParam(c, "grid_levels", 15),
+		MaxLossPct: strategy.GetFloatParam(c, "max_loss_pct", strategy.GetFloatParam(c, "max_drawdown_pct", 0.10)*100),
 	}
 }
 
@@ -250,6 +258,7 @@ func (m *Manager) strategyConfig(set Settings, fromConfig bool) map[string]inter
 		c["leverage"] = set.Leverage
 		c["spacing_pct"] = set.SpacingPct
 		c["grid_levels"] = set.Levels
+		c["max_loss_pct"] = set.MaxLossPct
 	}
 	return c
 }
@@ -269,21 +278,24 @@ func (m *Manager) startPending() {
 	}
 	m.mu.Unlock()
 	for _, s := range pending {
-		if err := m.launch(s); err != nil {
+		if err := m.launch(s, false); err != nil {
 			log.Error().Err(err).Str("pair", s.set.Pair).Msg("Grid did not start, will retry")
 		}
 	}
 }
 
-// launch starts a slot the caller has marked busy.
-func (m *Manager) launch(s *slot) error {
+// launch starts a slot the caller has marked busy. With resetLoss the loss limit
+// counts from now, instead of going on from the last run.
+func (m *Manager) launch(s *slot, resetLoss bool) error {
 	r := newRunner(&grid.GridStrategy{})
 	m.mu.Lock()
 	s.run = r // fills may arrive as soon as Init places orders
 	set, fromConfig := s.set, s.fromConfig
 	m.mu.Unlock()
 
-	err := m.opt.Engine.AddStrategy(r.grid, m.strategyConfig(set, fromConfig))
+	config := m.strategyConfig(set, fromConfig)
+	config["reset_loss"] = resetLoss
+	err := m.opt.Engine.AddStrategy(r.grid, config)
 	if err == nil {
 		err = m.subscribe(set.Pair, r)
 		if err != nil {
@@ -389,7 +401,7 @@ func (m *Manager) Start(set Settings, adopt bool) error {
 			return undo(fmt.Errorf("%s 不在可选列表里", set.Pair))
 		}
 	}
-	if err := m.checkMargin(set); err != nil {
+	if err := m.checkMargin(set, 0); err != nil {
 		return undo(err)
 	}
 	if !adopt {
@@ -411,7 +423,7 @@ func (m *Manager) Start(set Settings, adopt bool) error {
 		m.mu.Unlock()
 	}
 
-	if err := m.launch(s); err != nil {
+	if err := m.launch(s, true); err != nil {
 		if inner := errors.Unwrap(err); inner != nil {
 			err = inner // without "init strategy grid"
 		}
@@ -427,8 +439,9 @@ func (m *Manager) Start(set Settings, adopt bool) error {
 	return nil
 }
 
-// checkMargin keeps all grids together within the account's means.
-func (m *Manager) checkMargin(set Settings) error {
+// checkMargin keeps all grids together within the account's means. held is what
+// the pair's own grid already uses.
+func (m *Manager) checkMargin(set Settings, held float64) error {
 	balances, err := m.opt.Exchange.GetBalance("USDT")
 	if err != nil {
 		return fmt.Errorf("查询余额失败: %w", err)
@@ -439,21 +452,93 @@ func (m *Manager) checkMargin(set Settings) error {
 			total, available = b.Total, b.Available
 		}
 	}
-	if set.MarginUSDT > available {
-		return fmt.Errorf("可用余额只有 %.2f USDT", available)
+	if extra := set.MarginUSDT - held; extra > available {
+		return fmt.Errorf("还需要 %.2f USDT，可用余额只有 %.2f USDT", extra, available)
 	}
 	used := set.MarginUSDT
+	var estimated []*runner
 	m.mu.Lock()
 	for pair, s := range m.slots {
-		if pair != set.Pair && !s.halted {
-			used += s.set.MarginUSDT
+		if pair == set.Pair || s.halted {
+			continue
+		}
+		used += s.set.MarginUSDT
+		if s.set.MarginUSDT == 0 && s.run != nil && !s.busy {
+			estimated = append(estimated, s.run)
 		}
 	}
 	m.mu.Unlock()
+	for _, r := range estimated { // config.yaml grid without margin_usdt
+		used += r.grid.Capital()
+	}
 	if limit := total * maxMarginShare; used > limit {
 		return fmt.Errorf("所有网格合计投入 %.2f USDT，超过账户权益的 %.0f%%（%.2f USDT）", used, maxMarginShare*100, limit)
 	}
 	return nil
+}
+
+// Change is a new amount and loss limit for a running grid.
+type Change struct {
+	Pair       string  `json:"pair"`
+	MarginUSDT float64 `json:"margin_usdt"`
+	MaxLossPct float64 `json:"max_loss_pct"`
+	Reduce     bool    `json:"reduce"`     // close the position's excess at market
+	ResetLoss  bool    `json:"reset_loss"` // count the loss limit from now
+	// Preview only reports the effect
+	Preview bool `json:"preview"`
+	// MaxExcess is the excess the user saw in the preview. If it has grown since,
+	// the change is refused, so nobody closes more than they agreed to.
+	MaxExcess float64 `json:"max_excess"`
+}
+
+// Update changes the amount of a running grid. The other settings need a stop
+// and a new start, because they move the levels.
+func (m *Manager) Update(c Change) (grid.ResizePlan, error) {
+	var none grid.ResizePlan
+	m.mu.Lock()
+	s := m.slots[c.Pair]
+	if s == nil || s.busy || s.halted || s.run == nil {
+		m.mu.Unlock()
+		return none, fmt.Errorf("%s 没有正在运行的网格，不能修改", c.Pair)
+	}
+	set, r := s.set, s.run
+	s.busy = !c.Preview
+	m.mu.Unlock()
+	if !c.Preview {
+		defer func() {
+			m.mu.Lock()
+			s.busy = false
+			m.mu.Unlock()
+			m.dropViews()
+		}()
+	}
+
+	set.MarginUSDT, set.MaxLossPct = c.MarginUSDT, c.MaxLossPct
+	if err := set.validate(); err != nil {
+		return none, err
+	}
+	if held := r.grid.Capital(); set.MarginUSDT > held {
+		if err := m.checkMargin(set, held); err != nil {
+			return none, err
+		}
+	}
+	plan, err := r.grid.PlanResize(set.MarginUSDT, set.MaxLossPct)
+	if err != nil || c.Preview {
+		return plan, err
+	}
+	if c.Reduce && plan.Excess > c.MaxExcess*1.05 {
+		return plan, errors.New("仓位在预览之后变大了，请重新预览")
+	}
+	plan, err = r.grid.Resize(set.MarginUSDT, set.MaxLossPct, grid.ResizeOptions{Reduce: c.Reduce, ResetLoss: c.ResetLoss})
+	if err != nil {
+		return plan, err
+	}
+	m.mu.Lock()
+	// From now on the pair is managed here, also if it came from config.yaml
+	s.set, s.fromConfig = set, false
+	m.save()
+	m.mu.Unlock()
+	return plan, nil
 }
 
 // Stop ends a grid and cancels its orders. With closePosition the position is

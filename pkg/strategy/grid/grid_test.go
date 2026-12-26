@@ -588,3 +588,149 @@ func TestRestartResumesState(t *testing.T) {
 		t.Fatalf("resumed after an emergency close: profit=%v equity=%v", f.profit, f.startEquity)
 	}
 }
+
+func opening(ex *fakeExchange) map[float64]float64 {
+	out := map[float64]float64{}
+	for _, o := range ex.live {
+		if !o.ReduceOnly {
+			out[o.Price] = o.Amount
+		}
+	}
+	return out
+}
+
+func TestLossLimit(t *testing.T) {
+	ex := newFake(100)
+	ex.hold(exchange.Buy, 2, 110) // taken over 20 USDT under water
+	g := startGrid(t, ex, map[string]interface{}{"margin_usdt": 100.0, "max_loss_pct": 10.0})
+	g.OnTick(exchange.Ticker{Last: 100})
+	if g.stopped || g.pnl() != 0 {
+		t.Fatalf("old loss counted: pnl=%v", g.pnl())
+	}
+	g.OnTick(exchange.Ticker{Last: 96}) // -8
+	if g.stopped {
+		t.Fatal("closed below the limit")
+	}
+	// Half is closed at a loss: realized replaces unrealized, the sum stays
+	ex.hold(exchange.Buy, 1, 110)
+	g.OnFill(exchange.Trade{OrderID: "own-market-order", Pair: g.pair, Side: exchange.Sell, PnL: -14, Timestamp: time.Now().Add(time.Second)})
+	if g.pnl() != -8 {
+		t.Fatalf("pnl=%v, want -8", g.pnl())
+	}
+	g.OnFill(exchange.Trade{OrderID: "old", Pair: g.pair, PnL: -500, Timestamp: time.Now().Add(-time.Hour)})
+	if g.pnl() != -8 {
+		t.Fatal("history counted")
+	}
+	g.OnTick(exchange.Ticker{Last: 93})
+	if !g.stopped {
+		t.Fatalf("limit missed: loss=%v", g.loss())
+	}
+}
+
+func TestLossSurvivesRestart(t *testing.T) {
+	cfg := map[string]interface{}{"margin_usdt": 100.0, "state_path": filepath.Join(t.TempDir(), "s.json")}
+	ex := newFake(100)
+	g := startGrid(t, ex, cfg)
+	g.profit = -6
+	g.Stop()
+	if n := startGrid(t, ex, cfg); n.loss() != 6 {
+		t.Fatalf("loss=%v after restart", n.loss())
+	} else {
+		n.Stop()
+	}
+	cfg["reset_loss"] = true
+	if n := startGrid(t, ex, cfg); n.loss() != 0 || n.profit != -6 {
+		t.Fatalf("loss=%v profit=%v after reset", n.loss(), n.profit)
+	}
+}
+
+func TestPositionStaysWithinMargin(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, map[string]interface{}{"margin_usdt": 100.0})
+	ex.hold(exchange.Buy, g.maxPosition-g.quantityPerGrid, 100)
+	g.lastRebuild = time.Time{}
+	if err := g.rebuildGrid("auto_shift"); err != nil {
+		t.Fatal(err)
+	}
+	if b, s := ex.sides(); b != 1 || s < 5 {
+		t.Fatalf("buys=%d sells=%d, want room for one buy", b, s)
+	}
+}
+
+func TestResize(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, map[string]interface{}{"margin_usdt": 100.0})
+	before := opening(ex)
+	if _, err := g.Resize(200, 10, ResizeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	after := opening(ex)
+	if len(after) != len(before) || len(g.activeOrders) != len(ex.live) {
+		t.Fatalf("levels %d → %d", len(before), len(after))
+	}
+	for p := range before {
+		if after[p] != g.quantityPerGrid || after[p] <= before[p] {
+			t.Fatalf("level %v: %v → %v", p, before[p], after[p])
+		}
+	}
+	if _, err := g.Resize(0.01, 10, ResizeOptions{}); err == nil || g.marginUSDT != 200 {
+		t.Fatal("impossible amount applied")
+	}
+
+	// Smaller, position kept: nothing may add to it
+	ex.hold(exchange.Buy, 4, 100)
+	plan, err := g.Resize(100, 10, ResizeOptions{})
+	if err != nil || plan.Excess != 4-plan.MaxPosition || len(ex.market) != 0 {
+		t.Fatalf("%+v %v", plan, err)
+	}
+	if b, s := ex.sides(); b != 0 || s == 0 {
+		t.Fatalf("buys=%d sells=%d with an oversized long", b, s)
+	}
+	// Same again, now reducing
+	plan, err = g.Resize(100, 10, ResizeOptions{Reduce: true})
+	if err != nil || len(ex.market) != 1 || ex.market[0].Amount != plan.Excess || ex.market[0].Side != exchange.Sell || !ex.market[0].ReduceOnly {
+		t.Fatalf("%+v %v %+v", plan, err, ex.market)
+	}
+}
+
+func TestResizeRefusesInstantClose(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, map[string]interface{}{"margin_usdt": 100.0, "max_loss_pct": 10.0})
+	g.profit = -8
+	if _, err := g.Resize(50, 10, ResizeOptions{}); !errors.Is(err, ErrLossTooHigh) || g.marginUSDT != 100 {
+		t.Fatalf("err=%v margin=%v", err, g.marginUSDT)
+	}
+	if _, err := g.Resize(50, 10, ResizeOptions{ResetLoss: true}); err != nil {
+		t.Fatal(err)
+	}
+	g.OnTick(exchange.Ticker{Last: 100})
+	if g.stopped || g.profit != -8 {
+		t.Fatalf("stopped=%v profit=%v", g.stopped, g.profit)
+	}
+}
+
+func TestResizeKeepsOrderThatCannotBeCancelled(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, map[string]interface{}{"margin_usdt": 100.0})
+	n := len(ex.live)
+	ex.cancelErr = errors.New("already filled")
+	if _, err := g.Resize(200, 10, ResizeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.live) != n || len(g.activeOrders) != n {
+		t.Fatalf("live=%d tracked=%d, want %d: levels doubled", len(ex.live), len(g.activeOrders), n)
+	}
+}
+
+func TestExchangeStopFillEventHaltsGrid(t *testing.T) {
+	ex := newFake(100)
+	g := startGrid(t, ex, nil)
+	ex.hold(exchange.Buy, 1, 100)
+	tidy(g)
+	ex.price = g.stopLow - 1
+	ex.hold(exchange.Buy, 0, 0)
+	g.OnFill(exchange.Trade{OrderID: "algo", Pair: g.pair, Side: exchange.Sell, PnL: -5, Timestamp: time.Now().Add(time.Second)})
+	if !g.stopped {
+		t.Fatal("grid goes on after the exchange stop")
+	}
+}

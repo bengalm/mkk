@@ -37,6 +37,17 @@ label select,label input{display:block;width:100%;margin-top:4px}
 .facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin-bottom:16px}
 .facts div span{display:block;font-size:12px;color:#9ca3af;margin-bottom:2px}
 .facts div b{font-size:16px;font-weight:600}
+dialog{margin:auto;width:min(460px,calc(100vw - 32px));background:#1a1d28;color:#e1e5eb;border:1px solid #3a3e4f;border-radius:12px;padding:20px}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h2{font-size:16px;margin-bottom:14px}
+dialog form{grid-template-columns:1fr 1fr}
+dialog .wide{grid-column:1/-1}
+dialog .row{display:flex;gap:8px;justify-content:flex-end}
+.choice{display:flex;gap:8px;align-items:flex-start;color:#e1e5eb;font-size:13px;line-height:1.5;margin-top:8px}
+.choice input{display:inline;width:auto;margin:3px 0 0}
+#plan p{font-size:13px;line-height:1.7}
+#plan .note{color:#fcd34d;margin-top:8px}
+#e-err{color:#fca5a5;font-size:13px}
 #viz{position:relative;height:340px;overflow:hidden}
 .line{position:absolute;left:80px;right:90px;height:2px;border-radius:1px;background:#374151}
 .line.sell{background:#ef4444}.line.buy{background:#10b981}
@@ -69,7 +80,7 @@ label select,label input{display:block;width:100%;margin-top:4px}
     <h2>运行中的网格</h2>
     <p class="muted" id="empty" hidden>还没有网格。</p>
     <div class="scroll" id="table"><table>
-      <thead><tr><th>交易对</th><th>状态</th><th>方向</th><th>现价</th><th>持仓（张）</th><th>止损价</th><th>累计利润</th><th>成交</th><th>挂单</th><th>投入</th><th></th></tr></thead>
+      <thead><tr><th>交易对</th><th>状态</th><th>方向</th><th>现价</th><th>持仓（张）</th><th>止损价</th><th>盈亏（含浮动）</th><th>亏损 / 上限</th><th>成交</th><th>挂单</th><th>投入（USDT）</th><th></th></tr></thead>
       <tbody id="rows"></tbody>
     </table></div>
   </div>
@@ -85,6 +96,7 @@ label select,label input{display:block;width:100%;margin-top:4px}
       <label>杠杆<input id="f-leverage" type="number" min="1" max="20" step="1" value="3" required></label>
       <label>网格数量<input id="f-levels" type="number" min="4" max="50" step="1" value="15" required></label>
       <label>间距（%）<input id="f-spacing" type="number" min="0.2" max="10" step="any" value="1" required></label>
+      <label>亏损上限（投入的 %）<input id="f-loss" type="number" min="1" max="100" step="any" value="15" required></label>
       <button class="primary" id="go">启动</button>
     </form>
     <p class="muted" id="hint" style="margin-top:12px"></p>
@@ -97,6 +109,28 @@ label select,label input{display:block;width:100%;margin-top:4px}
     <div id="viz"></div>
   </div>
 </div>
+
+<dialog id="edit">
+  <h2 id="e-title"></h2>
+  <form id="e-form">
+    <label>投入（USDT）<input id="e-margin" type="number" min="1" step="any" required></label>
+    <label>亏损上限（投入的 %）<input id="e-loss" type="number" min="1" max="100" step="any" required></label>
+    <div id="plan" class="wide" hidden>
+      <p id="p-text"></p>
+      <div id="p-excess" hidden>
+        <p class="note" id="p-excess-text"></p>
+        <label class="choice"><input type="radio" name="excess" value="keep"><span>保留仓位。只挂减仓方向的单，等网格把仓位慢慢降下来</span></label>
+        <label class="choice"><input type="radio" name="excess" value="reduce"><span id="p-reduce"></span></label>
+      </div>
+      <div id="p-loss" hidden>
+        <p class="note" id="p-loss-text"></p>
+        <label class="choice"><input type="checkbox" id="e-reset"><span>从现在重新计算亏损，之前亏的不再计入上限</span></label>
+      </div>
+    </div>
+    <p id="e-err" class="wide" role="alert" hidden></p>
+    <div class="row wide"><button type="button" id="e-cancel">取消</button><button class="primary" id="e-ok">预览</button></div>
+  </form>
+</dialog>
 
 <script>
 const $=id=>document.getElementById(id);
@@ -174,19 +208,25 @@ function render(control){
     tr.onclick=()=>{selected=g.pair;render(control)};
     tr.append(el('td',g.pair));
     const c=el('td');c.append(el('span',st[0],'badge '+st[1]));tr.append(c);
-    if(g.error&&!g.stats){const e=el('td',g.error,'err');e.colSpan=8;tr.append(e)}
+    if(g.error&&!g.stats){const e=el('td',g.error,'err');e.colSpan=9;tr.append(e)}
     else{
       const inv=s.inventory_size||0;
       tr.append(el('td',DIR[s.effective_dir||g.direction]||'-'),el('td',price(s.last_price,s)),
         el('td',inv?(inv>0?'多 ':'空 ')+Math.abs(inv):'无'),el('td',price(s.stop_loss,s)),
-        el('td',signed(s.profit),tone(s.profit)),el('td',s.trades||0),el('td',s.active_orders||0),
-        el('td',g.margin_usdt?g.margin_usdt+' × '+g.leverage+' 倍':g.leverage+' 倍'));
+        el('td',signed(s.pnl),tone(s.pnl)),el('td',(s.loss||0).toFixed(2)+' / '+(s.loss_limit||0).toFixed(2),s.loss>s.loss_limit*0.7&&s.loss_limit?'negative':''),el('td',s.trades||0),el('td',s.active_orders||0),
+        el('td',(g.margin_usdt||'约 '+(s.capital||0).toFixed(0))+' × '+g.leverage+' 倍'));
     }
     const a=el('td');
     if(control){
       const add=(text,close,cls)=>{const b=el('button',text,cls);b.disabled=busy||g.status==='busy';b.style.marginRight='6px';b.onclick=e=>{e.stopPropagation();stop(g,close)};a.append(b)};
       if(g.status==='halted'||g.status==='error')add('移除',false);
-      else{if(g.status!=='closing')add('停止，保留仓位',false);add('停止并平仓',true,'danger')}
+      else{
+        if(g.status!=='closing'){
+          const b=el('button','改金额');b.disabled=busy||g.status==='busy'||!g.stats;b.style.marginRight='6px';
+          b.onclick=e=>{e.stopPropagation();openEdit(g)};a.append(b);
+          add('停止，保留仓位',false);
+        }
+        add('停止并平仓',true,'danger')}
     }
     tr.append(a);return tr;
   }));
@@ -198,7 +238,7 @@ function detail(g){
   if($('detail').hidden)return;
   const s=g.stats;
   $('d-title').textContent=g.pair;
-  const f=[['开仓均价',s.inventory_size?price(s.entry_price,s):'-'],['每格数量（张）',s.quantity],['当前间距',s.spacing_pct+'%'],
+  const f=[['已实现盈亏',signed(s.profit)],['浮动盈亏',signed(s.unrealized)],['仓位上限（张）',s.max_position||'未限制'],['开仓均价',s.inventory_size?price(s.entry_price,s):'-'],['每格数量（张）',s.quantity],['当前间距',s.spacing_pct+'%'],
     ['ATR',price(s.atr,s)],['交易所止损单',s.exchange_stop?'已挂':s.inventory_size?'未挂':'无持仓'],
     ['重建次数',s.rebuilds||0],['运行时间',s.runtime_hours<1?Math.round(s.runtime_hours*60)+' 分钟':s.runtime_hours+' 小时']];
   if(s.ai_signal)f.push(['AI 信号',(DIR[s.ai_direction]||s.ai_direction)+' '+Math.round(s.ai_confidence*100)+'%']);
@@ -238,8 +278,8 @@ function stop(g,close){
 
 $('start').onsubmit=e=>{
   e.preventDefault();
-  const b={pair:$('f-pair').value,direction:$('f-direction').value,margin_usdt:+$('f-margin').value,leverage:+$('f-leverage').value,levels:+$('f-levels').value,spacing_pct:+$('f-spacing').value};
-  if(!confirm((testnet?'【模拟盘】':'【实盘，会用真实资金下单】')+'\n启动 '+b.pair+' 网格：'+DIR[b.direction]+'，投入 '+b.margin_usdt+' USDT，'+b.leverage+' 倍杠杆，'+b.levels+' 格，间距 '+b.spacing_pct+'%？'))return;
+  const b={pair:$('f-pair').value,direction:$('f-direction').value,margin_usdt:+$('f-margin').value,leverage:+$('f-leverage').value,levels:+$('f-levels').value,spacing_pct:+$('f-spacing').value,max_loss_pct:+$('f-loss').value};
+  if(!confirm((testnet?'【模拟盘】':'【实盘，会用真实资金下单】')+'\n启动 '+b.pair+' 网格：'+DIR[b.direction]+'，投入 '+b.margin_usdt+' USDT，'+b.leverage+' 倍杠杆，'+b.levels+' 格，间距 '+b.spacing_pct+'%。\n这个网格亏损达到 '+(b.margin_usdt*b.max_loss_pct/100).toFixed(2)+' USDT 时会自动平仓。'))return;
   act(async()=>{
     try{await api('/api/grids/start',b)}
     catch(err){
@@ -248,6 +288,49 @@ $('start').onsubmit=e=>{
     }
     selected=b.pair;say(b.pair+' 网格已启动',true);
   });
+};
+let editing=null,plan=null;
+function editError(t){$('e-err').textContent=t||'';$('e-err').hidden=!t}
+function clearPlan(){plan=null;$('plan').hidden=true;$('e-ok').textContent='预览';editError('')}
+function openEdit(g){
+  editing=g.pair;clearPlan();
+  $('e-title').textContent='修改 '+g.pair;
+  $('e-margin').value=g.margin_usdt||Math.round(g.stats.capital);
+  $('e-loss').value=g.max_loss_pct;
+  $('edit').showModal();
+}
+function showPlan(p){
+  plan=p;$('plan').hidden=false;$('e-ok').textContent='确认修改';
+  $('p-text').textContent='投入 '+p.old_margin.toFixed(2)+' → '+p.new_margin+' USDT，每格 '+p.old_quantity+' → '+p.new_quantity+' 张。挂单价位不变，只换数量。'
+    +'仓位最多 '+p.max_position+' 张，亏损达到 '+p.new_limit.toFixed(2)+' USDT 时自动平仓，目前已亏 '+p.loss.toFixed(2)+' USDT。';
+  $('p-excess').hidden=!p.excess;
+  if(p.excess){
+    $('p-excess-text').textContent='当前持仓 '+Math.abs(p.position)+' 张，比新上限多 '+p.excess+' 张，怎么处理？';
+    $('p-reduce').textContent='立即减仓。按市价平掉多出的 '+p.excess+' 张，浮动盈亏会变成实际盈亏';
+    document.querySelectorAll('[name=excess]').forEach(r=>r.checked=false);
+  }
+  $('p-loss').hidden=!p.loss_too_high;$('e-reset').checked=false;
+  if(p.loss_too_high)$('p-loss-text').textContent='已亏 '+p.loss.toFixed(2)+' USDT，超过新上限 '+p.new_limit.toFixed(2)+' USDT，直接修改会马上平仓。';
+}
+$('e-margin').oninput=$('e-loss').oninput=clearPlan;
+$('e-cancel').onclick=()=>$('edit').close();
+$('e-form').onsubmit=async e=>{
+  e.preventDefault();
+  const b={pair:editing,margin_usdt:+$('e-margin').value,max_loss_pct:+$('e-loss').value};
+  if(plan){
+    const choice=document.querySelector('[name=excess]:checked');
+    if(plan.excess&&!choice)return editError('请选择多出的仓位怎么处理');
+    if(plan.loss_too_high&&!$('e-reset').checked)return editError('请勾选重新计算亏损，或调高投入、亏损上限');
+    b.reduce=!!plan.excess&&choice.value==='reduce';b.reset_loss=$('e-reset').checked;b.max_excess=plan.excess;
+  }else b.preview=true;
+  editError('');busy=true;$('e-ok').disabled=true;
+  try{
+    const p=await api('/api/grids/update',b);
+    if(b.preview)showPlan(p);
+    else{$('edit').close();say(p.warning||editing+' 已修改',!p.warning)}
+  }catch(err){clearPlan();editError(err.message)}
+  busy=false;$('e-ok').disabled=false;
+  if(!b.preview)await refresh();
 };
 $('login-form').onsubmit=e=>{e.preventDefault();token=$('token').value.trim();$('token').value='';localStorage.setItem('mkk_token',token);say('');refresh()};
 $('logout').onclick=()=>{token='';localStorage.removeItem('mkk_token');loaded=false;refresh()};

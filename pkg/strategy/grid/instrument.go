@@ -67,21 +67,32 @@ func (g *GridStrategy) px(p float64) string {
 	return strconv.FormatFloat(p, 'f', decimals(g.inst.TickSize), 64)
 }
 
-// sizeFromMargin spreads marginUSDT × leverage evenly over the levels.
-func (g *GridStrategy) sizeFromMargin() (float64, error) {
+// sizeFor spreads margin × leverage evenly over the levels. It returns the
+// contracts per level and the largest position the margin allows.
+func (g *GridStrategy) sizeFor(margin float64) (qty, maxPos float64, err error) {
 	ticker, err := g.Exchange().GetTicker(g.pair)
 	if err != nil {
-		return 0, fmt.Errorf("get price for sizing: %w", err)
+		return 0, 0, fmt.Errorf("get price for sizing: %w", err)
 	}
 	if ticker.Last <= 0 || g.gridLevels <= 0 || g.leverage <= 0 {
-		return 0, fmt.Errorf("cannot size grid: price=%v levels=%d leverage=%d", ticker.Last, g.gridLevels, g.leverage)
+		return 0, 0, fmt.Errorf("cannot size grid: price=%v levels=%d leverage=%d", ticker.Last, g.gridLevels, g.leverage)
 	}
 	perContract := ticker.Last * g.inst.CtVal
-	levels := float64(g.gridLevels/2*2 + 1) // both halves and the center
-	qty := g.floorQty(g.marginUSDT * float64(g.leverage) / levels / perContract)
+	maxPos = g.floorQty(margin * float64(g.leverage) / perContract)
+	qty = g.floorQty(margin * float64(g.leverage) / g.levelCount() / perContract)
 	if qty < g.inst.MinSize || qty <= 0 {
-		need := g.inst.MinSize * perContract * levels / float64(g.leverage)
-		return 0, fmt.Errorf("投入 %.2f USDT 太少: %s 在 %d 格、%d 倍杠杆下至少需要 %.2f USDT", g.marginUSDT, g.pair, g.gridLevels, g.leverage, math.Ceil(need*100)/100)
+		need := g.inst.MinSize * perContract * g.levelCount() / float64(g.leverage)
+		return 0, 0, fmt.Errorf("投入 %.2f USDT 太少: %s 在 %d 格、%d 倍杠杆下至少需要 %.2f USDT", margin, g.pair, g.gridLevels, g.leverage, math.Ceil(need*100)/100)
 	}
-	return qty, nil
+	return qty, maxPos, nil
+}
+
+// applyMargin sizes the grid from marginUSDT.
+func (g *GridStrategy) applyMargin() error {
+	qty, maxPos, err := g.sizeFor(g.marginUSDT)
+	if err != nil {
+		return err
+	}
+	g.quantityPerGrid, g.maxPosition = qty, maxPos
+	return nil
 }

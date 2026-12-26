@@ -34,6 +34,7 @@ func TestAuth(t *testing.T) {
 		{open, "GET", "/api/grids", "", http.StatusOK},
 		{open, "POST", "/api/grids/start", "", http.StatusForbidden},
 		{open, "POST", "/api/grids/stop", "", http.StatusForbidden},
+		{open, "POST", "/api/grids/update", "", http.StatusForbidden},
 		{locked, "GET", "/", "", http.StatusOK},
 		{locked, "GET", "/api/grids", "", http.StatusUnauthorized},
 		{locked, "GET", "/api/trades", "wrong", http.StatusUnauthorized},

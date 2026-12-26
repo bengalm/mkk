@@ -313,7 +313,7 @@ func tradeCmd() *cobra.Command {
 						emoji = "🚨"
 					case "trend_change":
 						emoji = "🔄"
-					case "grid_rebuild":
+					case "grid_rebuild", "grid_resize":
 						emoji = "🔧"
 					case "volatility_pause":
 						emoji = "⏸️"

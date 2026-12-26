@@ -43,6 +43,7 @@ type OKXExchange struct {
 	orderHandlers   []func(exchange.Trade)            // private WS order fill handlers
 	orderMu         sync.Mutex                         // protects orderHandlers + dispatchedOrders
 	dispatchedOrders map[string]bool                   // dedup: orderID → dispatched
+	dispatchedBefore map[string]bool                   // the previous 1000, see dispatchFill
 	wsDone          chan struct{}                       // signal to stop WS read loops
 	// Fill reconciliation
 	reconcileMu     sync.Mutex
@@ -1054,16 +1055,17 @@ func (o *OKXExchange) loginPrivate(conn *websocket.Conn) error {
 func (o *OKXExchange) dispatchFill(trade exchange.Trade) {
 	o.orderMu.Lock()
 	// Dedup: skip if this order was already dispatched
-	if o.dispatchedOrders[trade.OrderID] {
+	if o.dispatchedOrders[trade.OrderID] || o.dispatchedBefore[trade.OrderID] {
 		o.orderMu.Unlock()
 		log.Debug().Str("order_id", trade.OrderID).Msg("Fill dedup: skipping already dispatched")
 		return
 	}
 	o.dispatchedOrders[trade.OrderID] = true
-	// Prevent unbounded growth: clear if >1000 entries
-	if len(o.dispatchedOrders) > 1000 {
+	// Prevent unbounded growth, but keep the last 1000: reconciliation looks at
+	// recent orders again, and a fill booked twice would distort the profit.
+	if len(o.dispatchedOrders) >= 1000 {
+		o.dispatchedBefore = o.dispatchedOrders
 		o.dispatchedOrders = make(map[string]bool)
-		o.dispatchedOrders[trade.OrderID] = true
 	}
 	handlers := make([]func(exchange.Trade), len(o.orderHandlers))
 	copy(handlers, o.orderHandlers)
@@ -1189,7 +1191,8 @@ func (o *OKXExchange) handleOrderUpdate(data json.RawMessage) {
 	}
 
 	for _, ord := range orders {
-		if ord.State != "filled" {
+		// A cancelled order may have filled in part before
+		if ord.State != "filled" && ord.State != "canceled" {
 			continue
 		}
 		fillSz := parseFloat(ord.FillSz)
@@ -1296,7 +1299,8 @@ func (o *OKXExchange) reconcileFills() {
 	}
 
 	for _, ord := range rows {
-		if ord.State != "filled" {
+		// A cancelled order may have filled in part before
+		if ord.State != "filled" && ord.State != "canceled" {
 			continue
 		}
 		uts, _ := strconv.ParseInt(ord.UTime, 10, 64)

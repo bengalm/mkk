@@ -37,7 +37,8 @@ strategy:
       leverage: 3
       direction: "auto"       # auto, both, long, short
       auto_range: true        # false = use high_price / low_price
-      max_drawdown_pct: 0.10  # fraction, 0.10 = 10%
+      max_loss_pct: 10        # % of the amount in this grid; closes this grid only
+      max_drawdown_pct: 0.10  # spot grids only: loss of the USDT balance, 0.10 = 10%
       stop_anchor: true       # stop-loss only tightens while a position is open
       exchange_stop: true     # keep the stop-loss on OKX too (works while the bot is down)
       max_runtime_hours: 168  # closes the grid AND its position when reached; 0 = no limit; also for dashboard grids
@@ -51,7 +52,7 @@ strategy:
 risk:
   max_position_usdt: 100    # USDT
   max_daily_loss: 30        # USDT
-  max_drawdown_pct: 15      # %
+  max_drawdown_pct: 15      # % of the whole account; closes ALL grids
   max_open_positions: 3
   default_leverage: 5
   min_risk_reward: 2.0

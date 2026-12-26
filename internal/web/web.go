@@ -87,6 +87,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/grids", s.handleGrids)
 	s.mux.HandleFunc("GET /api/grids/candidates", s.handleCandidates)
 	s.mux.HandleFunc("POST /api/grids/start", s.control(s.handleGridStart))
+	s.mux.HandleFunc("POST /api/grids/update", s.control(s.handleGridUpdate))
 	s.mux.HandleFunc("POST /api/grids/stop", s.control(s.handleGridStop))
 
 	// API endpoints
@@ -158,6 +159,20 @@ func (s *Server) handleGridStart(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.jsonResponse(w, map[string]bool{"ok": true})
 	}
+}
+
+func (s *Server) handleGridUpdate(w http.ResponseWriter, r *http.Request) {
+	var req gridmgr.Change
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.errorResponse(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	plan, err := s.grids.Update(req)
+	if err != nil {
+		s.errorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.jsonResponse(w, plan)
 }
 
 func (s *Server) handleGridStop(w http.ResponseWriter, r *http.Request) {

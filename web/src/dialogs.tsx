@@ -17,7 +17,7 @@ function useAction() {
   return { busy, error, run, clear: () => setError(undefined) }
 }
 
-type Done = (message: string, warning?: boolean) => void
+type Done = (message: string, warning?: boolean, pair?: string) => void
 
 const fill = (p: Params) => ({ direction: p.direction, leverage: String(p.leverage), levels: String(p.levels), spacing: String(p.spacing_pct), loss: String(p.max_loss_pct) })
 
@@ -56,7 +56,7 @@ export function CreateDialog({ testnet, aiOn, preset, onClose, onDone }: {
         pair, direction: form.direction, margin_usdt: +form.margin, leverage: +form.leverage,
         levels: +form.levels, spacing_pct: +form.spacing, max_loss_pct: +form.loss, adopt: conflict,
       })
-      onDone(`${pair} 网格已启动`)
+      onDone(`${pair} 网格已启动`, false, pair)
     })
   }
   return (

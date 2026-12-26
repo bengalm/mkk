@@ -23,7 +23,7 @@ export function GridTable({ grids, available, control, busy, selected, onSelect,
   onSelect: (pair: string) => void; onAction: (a: Action) => void; onCreate: () => void
 }) {
   return (
-    <Card title="网格策略" note={available ? `${grids.length} 个` : undefined}
+    <Card title="网格策略" note={available ? `${grids.length} 个${grids.length > 1 ? '，点一行查看它的走势和详情' : ''}` : undefined}
       actions={control && <button className="btn btn-primary" disabled={busy} onClick={onCreate}>新建网格</button>}>
       {!grids.length ? (
         <Empty>{available ? '还没有网格' : '没有网格在运行。用 mkk trade grid 启动程序后，这里会显示网格。'}</Empty>
@@ -32,7 +32,7 @@ export function GridTable({ grids, available, control, busy, selected, onSelect,
           <table className="w-full text-[13px] whitespace-nowrap tabular-nums [&_td]:px-3 [&_td]:py-2.5 [&_td:first-child]:pl-4 [&_th]:px-3 [&_th]:py-2 [&_th]:font-medium [&_th:first-child]:pl-4">
             <thead className="border-edge text-dim border-b text-xs">
               <tr className="text-right">
-                <th className="text-left">交易对</th><th className="text-left">状态</th><th className="text-left">方向</th><th>现价</th><th>持仓（张）</th>
+                <th className="text-left">交易对</th><th className="text-left">状态</th><th className="text-left">模式 / 当前方向</th><th>现价</th><th>持仓（张）</th>
                 <th>盈亏（含浮动）</th><th className="text-left">亏损 / 上限（USDT）</th><th>止损价</th><th>成交</th><th>挂单</th><th>投入（USDT）</th>
                 {control && <th className="text-left">操作</th>}
               </tr>
@@ -41,10 +41,10 @@ export function GridTable({ grids, available, control, busy, selected, onSelect,
               {grids.map(g => {
                 const s = g.stats, st = STATUS[g.status], idle = g.status === 'halted' || g.status === 'error'
                 const act = (kind: Action['kind'], text: string, cls = '') => (
-                  <button className={`btn px-2.5 py-1 text-xs ${cls}`} disabled={busy || g.status === 'busy'} onClick={() => onAction({ kind, grid: g })}>{text}</button>
+                  <button className={`btn px-2.5 py-1 text-xs ${cls}`} disabled={busy || g.status === 'busy'} onClick={e => { e.stopPropagation(); onAction({ kind, grid: g }) }}>{text}</button>
                 )
                 return (
-                  <tr key={g.pair} className={`border-edge/60 border-b text-right last:border-0 ${g.pair === selected ? 'bg-cyan-400/5' : 'hover:bg-white/2'}`}>
+                  <tr key={g.pair} onClick={() => onSelect(g.pair)} className={`border-edge/60 cursor-pointer border-b text-right last:border-0 ${g.pair === selected ? 'bg-cyan-400/5' : 'hover:bg-white/2'}`}>
                     <td className="text-left">
                       <button aria-pressed={g.pair === selected} onClick={() => onSelect(g.pair)} className="group text-left">
                         <span className={`font-semibold group-hover:text-cyan-300 ${g.pair === selected ? 'text-cyan-300' : 'text-white'}`}>{coin(g.pair)}</span>
@@ -53,7 +53,10 @@ export function GridTable({ grids, available, control, busy, selected, onSelect,
                     </td>
                     <td className="text-left"><span className={`rounded-full border px-2 py-0.5 text-xs ${st.tone}`}>{st.text}</span></td>
                     {s ? <>
-                      <td className="text-left">{DIRECTION[s.effective_dir] ?? '—'}</td>
+                      <td className="text-left">
+                        <span className={`mr-1.5 rounded border px-1.5 py-0.5 text-xs ${g.direction === 'auto' ? 'border-cyan-400/30 text-cyan-300' : 'border-edge text-dim'}`}>{g.direction === 'auto' ? '自动' : '固定'}</span>
+                        {DIRECTION[s.effective_dir] ?? '—'}
+                      </td>
                       <td>{price(s.last_price, s)}</td>
                       <td>{s.inventory_size ? `${s.inventory_size > 0 ? '多' : '空'} ${Math.abs(s.inventory_size)}` : '无'}</td>
                       <td className={tone(s.pnl)}>{signed(s.pnl)}</td>

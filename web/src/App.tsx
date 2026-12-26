@@ -117,7 +117,7 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
   const now = new Date()
   const today = days.data?.find(x => x.date === `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`)
   const close = () => setDialog(undefined)
-  const done = (text: string, warning = false) => { close(); setToast({ text, warning }); void live.refresh() }
+  const done = (text: string, warning = false, pair?: string) => { close(); if (pair) setPicked(pair); setToast({ text, warning }); void live.refresh() }
 
   return (
     <div className="mx-auto max-w-[1720px] space-y-4 p-4 lg:px-6">

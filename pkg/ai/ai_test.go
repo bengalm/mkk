@@ -66,10 +66,9 @@ func TestSuggest(t *testing.T) {
 	defer srv.Close()
 	c := New(Config{BaseURL: srv.URL, APIKey: "k", Model: "m"})
 	for in, ok := range map[string]bool{
-		`{"direction":"both","spacing_pct":0.8,"levels":12,"leverage":3,"reason":"r"}`: true,
-		`{"direction":"neutral","spacing_pct":0.8,"levels":12,"leverage":3}`:           false,
-		`{"direction":"both","levels":12,"leverage":3}`:                                false,
-		`{"direction":"both","spacing_pct":-1,"levels":12,"leverage":3}`:               false,
+		`{"spacing_pct":0.8,"levels":12,"leverage":3,"reason":"r"}`: true,
+		`{"levels":12,"leverage":3}`:                                false,
+		`{"spacing_pct":-1,"levels":12,"leverage":3}`:               false,
 	} {
 		content = in
 		if s, err := c.Suggest(context.Background(), "x"); (err == nil) != ok {

@@ -223,7 +223,7 @@ entry from `grids.json`.
 ### Choosing pairs and parameters
 
 "选币评分" on the dashboard scores the ten candidates when you press the button; it
-never runs or trades by itself. Points out of 100:
+never runs or trades by itself. "收起" folds the panel; the browser remembers it. Points out of 100:
 
 | Points | What | Better |
 |---|---|---|
@@ -253,6 +253,8 @@ The token travels unencrypted over plain HTTP: run both on one server or use a t
 form, fills in direction, spacing, levels, leverage and loss limit. You choose the
 amount and confirm.
 
+- Direction: always "自动判断" (`auto`). It follows the trend and runs both ways when
+  there is none. Choose a fixed direction yourself if you want no switching.
 - Spacing: about one hour's movement, 0.3% to 3%. Levels: as many as fit the grid's
   range. Leverage: at most 3, less if a stop-out would cost over 12% of the margin.
 - "AI 推荐" (needs the `ai` section) lets the model adjust them. Its spacing and

@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { api, type AIState, type Advice } from './api'
-import { TREND, clock, coin, stamp } from './format'
+import { api, type AIState, type Advice, type Grid } from './api'
+import { DIRECTION, TREND, clock, coin, stamp } from './format'
 import { Card, Empty, ErrorText } from './ui'
 
 const INTERVALS = [[15, '每 15 分钟'], [30, '每 30 分钟'], [60, '每 1 小时'], [120, '每 2 小时'], [240, '每 4 小时'], [480, '每 8 小时'], [720, '每 12 小时'], [0, '关闭']] as const
@@ -30,7 +30,7 @@ function Item({ a }: { a: Advice }) {
   )
 }
 
-export function AICard({ ai, control, refresh }: { ai?: AIState; control: boolean; refresh: () => Promise<void> }) {
+export function AICard({ ai, grids, control, refresh }: { ai?: AIState; grids: Grid[]; control: boolean; refresh: () => Promise<void> }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   if (!ai) return null
@@ -40,6 +40,7 @@ export function AICard({ ai, control, refresh }: { ai?: AIState; control: boolea
     try { await api(path, body); await refresh() } catch (e) { setError((e as Error).message) }
     setBusy(false)
   }
+  const fixed = grids.filter(g => g.direction !== 'auto' && g.status !== 'halted')
   const custom = !INTERVALS.some(([m]) => m === ai.interval_min)
   return (
     <Card title="AI 趋势" note={ai.configured && ai.model}
@@ -58,6 +59,9 @@ export function AICard({ ai, control, refresh }: { ai?: AIState; control: boolea
         : !ai.pairs.length ? <Empty>没有方向为「自动判断」的运行中网格</Empty>
         : <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{ai.pairs.map(a => <Item key={a.pair} a={a} />)}</ul>}
       {ai.configured && !ai.interval_min && ai.pairs.length > 0 && <p className="text-dim mt-2 text-xs">已关闭。当前判断过期后，方向由内置趋势判断决定。</p>}
+      {ai.configured && fixed.length > 0 && <p className="text-dim mt-2 text-xs">
+        不参与分析：{fixed.map(g => `${coin(g.pair)}（固定${DIRECTION[g.direction] ?? g.direction}）`).join('、')}。想用 AI 趋势，请停止后用「自动判断」重新建。
+      </p>}
     </Card>
   )
 }

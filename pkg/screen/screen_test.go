@@ -55,7 +55,7 @@ func evaluate(t *testing.T, in Input) Result {
 
 func TestSidewaysBeatsTrend(t *testing.T) {
 	good, bad := evaluate(t, market(sideways)), evaluate(t, market(rally))
-	if good.Verdict != "good" || good.Params.Direction != "both" || good.RoundsPerDay < 2 {
+	if good.Verdict != "good" || good.Params.Direction != "auto" || good.RoundsPerDay < 2 {
 		t.Errorf("sideways: %+v", good)
 	}
 	if bad.Verdict != "poor" || bad.Params.Direction != "auto" || !strings.Contains(strings.Join(bad.Reasons, ""), "单边") {

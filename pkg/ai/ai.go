@@ -60,14 +60,13 @@ const instructions = `你是加密货币永续合约的趋势分析员。根据�
 const gridInstructions = `你是加密货币永续合约网格策略的参数顾问。根据用户给出的行情数据和统计，为新开的网格推荐参数。
 要求：
 - 只依据给出的数据，不要假设任何新闻或数据之外的信息。
-- 网格靠价格来回波动赚钱，怕单边行情。横盘用 both；方向明确才用 long 或 short；不确定用 auto（由程序持续判断）。
+- 网格靠价格来回波动赚钱，怕单边行情。做多、做空还是双向由程序另外持续判断，不用你给。
 - 以程序算出的参数为基准，有理由才调整。间距要明显高于来回手续费 0.04%。杠杆不能超过基准值。
 - 清算区是模型估算值，只作参考。
-只输出一个 JSON 对象：{"direction":"both|long|short|auto","spacing_pct":0.0,"levels":0,"leverage":0,"reason":"不超过 100 字的中文理由"}`
+只输出一个 JSON 对象：{"spacing_pct":0.0,"levels":0,"leverage":0,"reason":"不超过 100 字的中文理由"}`
 
 // Suggestion holds grid settings proposed by the model.
 type Suggestion struct {
-	Direction  string  `json:"direction"` // auto, both, long, short
 	SpacingPct float64 `json:"spacing_pct"`
 	Levels     int     `json:"levels"`
 	Leverage   int     `json:"leverage"`
@@ -92,12 +91,6 @@ func (c *Client) Suggest(ctx context.Context, prompt string) (Suggestion, error)
 	var s Suggestion
 	if err := decode(content, &s); err != nil {
 		return Suggestion{}, err
-	}
-	s.Direction = strings.ToLower(strings.TrimSpace(s.Direction))
-	switch s.Direction {
-	case "auto", "both", "long", "short":
-	default:
-		return Suggestion{}, fmt.Errorf("模型返回的方向无效: %q", clean(s.Direction))
 	}
 	if s.SpacingPct <= 0 || s.Levels <= 0 || s.Leverage <= 0 {
 		return Suggestion{}, errors.New("模型返回的参数不完整")

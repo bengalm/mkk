@@ -192,10 +192,8 @@ func near(list []datahub.Cluster, price, reach float64) (sum float64) {
 
 // suggest derives the settings from volatility.
 func (r *Result) suggest(hourATR float64) Params {
-	p := Params{Direction: "both"}
-	if r.Trend >= 1.2 {
-		p.Direction = "auto"
-	}
+	// auto runs both ways while there is no trend, so it covers sideways markets too
+	p := Params{Direction: "auto"}
 	// A level apart by about one hour's movement fills several times a day
 	p.SpacingPct = math.Round(clamp(hourATR, minSpacing, maxSpacing)*20) / 20
 	// The grid places nothing outside its range, so more levels would lie idle

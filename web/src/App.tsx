@@ -153,7 +153,7 @@ function Terminal({ onAuth }: { onAuth: (t: string) => void }) {
         onSelect={setPicked} onAction={setDialog} onCreate={() => setDialog({ kind: 'create' })} />
 
       {d?.available && <ScreenCard control={d.control} aiOn={!!ai.data?.configured} onUse={(pair, params) => setDialog({ kind: 'create', pair, params })} />}
-      <AICard ai={ai.data} control={!!d?.control} refresh={ai.refresh} />
+      <AICard ai={ai.data} grids={grids} control={!!d?.control} refresh={ai.refresh} />
 
       <div className="grid gap-4 xl:grid-cols-3">
         <PriceCard grid={selected} />

@@ -5,12 +5,12 @@ export function Card({ title, note, actions, className = '', children }: {
 }) {
   return (
     <section className={`card flex min-w-0 flex-col p-4 ${className}`}>
-      <header className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h2 className="text-[15px] font-semibold text-white">{title}</h2>
         {note && <span className="text-dim text-xs">{note}</span>}
         {actions && <div className="ml-auto">{actions}</div>}
       </header>
-      {children}
+      {children && <div className="mt-3 flex min-w-0 flex-1 flex-col">{children}</div>}
     </section>
   )
 }

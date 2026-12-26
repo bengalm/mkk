@@ -77,9 +77,9 @@ func TestRecommend(t *testing.T) {
 	if err := set.validate(); err != nil {
 		t.Fatal(err)
 	}
-	a.suggestion = ai.Suggestion{Direction: "long", SpacingPct: 0.01, Levels: 500, Leverage: 100, Reason: "r"}
+	a.suggestion = ai.Suggestion{SpacingPct: 0.01, Levels: 500, Leverage: 100, Reason: "r"}
 	rec, err := m.Recommend(ctx, sol, true)
-	if err != nil || rec.Source != "ai" || rec.Direction != "long" || rec.Leverage > base.Leverage || rec.SpacingPct < 0.3 || rec.Levels > 50 {
+	if err != nil || rec.Source != "ai" || rec.Direction != "auto" || rec.Leverage > base.Leverage || rec.SpacingPct < 0.3 || rec.Levels > 50 {
 		t.Fatalf("the model's values must be bounded: %+v %v", rec, err)
 	}
 	if !strings.Contains(a.prompts[0], "清算区") {

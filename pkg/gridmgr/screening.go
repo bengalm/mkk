@@ -253,7 +253,7 @@ func facts(r screen.Result, hubErr error) string {
 			fmt.Fprintf(&b, "多空账户比 %.2f\n", r.LongShort)
 		}
 	}
-	fmt.Fprintf(&b, "程序按波动率算出的参数: direction=%s spacing_pct=%.2f levels=%d leverage=%d\n", p.Direction, p.SpacingPct, p.Levels, p.Leverage)
+	fmt.Fprintf(&b, "程序按波动率算出的参数: spacing_pct=%.2f levels=%d leverage=%d\n", p.SpacingPct, p.Levels, p.Leverage)
 	return b.String()
 }
 
@@ -261,7 +261,7 @@ func facts(r screen.Result, hubErr error) string {
 // leverage, and a spacing and level count within a factor of two.
 func bound(s ai.Suggestion, r screen.Result) screen.Params {
 	base := r.Params
-	p := screen.Params{Direction: s.Direction}
+	p := screen.Params{Direction: base.Direction}
 	p.SpacingPct = math.Round(math.Max(0.3, math.Min(base.SpacingPct*2, math.Max(base.SpacingPct/2, s.SpacingPct)))*100) / 100
 	p.Levels = max(4, min(50, base.Levels*2, max(base.Levels/2, s.Levels)))
 	p.Leverage = max(1, min(base.Leverage, s.Leverage))

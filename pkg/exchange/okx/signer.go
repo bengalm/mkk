@@ -87,7 +87,7 @@ func ISOTimestamp() string {
 	offset := serverTimeOffset
 	serverTimeOffsetMu.RUnlock()
 	adjusted := time.Now().UTC().Add(-offset)
-	return adjusted.Format("2006-01-02T15:04:05.999Z")
+	return adjusted.Format("2006-01-02T15:04:05.000Z")
 }
 
 // WSTimestamp returns Unix epoch seconds adjusted to OKX server clock.

@@ -27,19 +27,23 @@ strategy:
       amount: 0.001
     grid:
       pair: "BTC-USDT"
-      upper_price: 80000
-      lower_price: 50000
-      grids: 20
-      amount: 0.001
+      grid_levels: 15
+      spacing_pct: 1.5        # %
+      quantity_per_grid: 0.001
+      leverage: 3
+      direction: "auto"       # auto, both, long, short
+      auto_range: true        # false = use high_price / low_price
+      max_drawdown_pct: 0.10  # fraction, 0.10 = 10%
+      max_runtime_hours: 168  # closes the grid AND its position when reached; 0 = no limit
     dca:
       pair: "BTC-USDT"
       interval: "24h"
-      amount: 100
+      total_investment: 1000
+      order_count: 10
       take_profit: 0.10
-      max_orders: 10
 
 risk:
-  max_position_size: 100    # USDT
+  max_position_usdt: 100    # USDT
   max_daily_loss: 30        # USDT
   max_drawdown_pct: 15      # %
   max_open_positions: 3

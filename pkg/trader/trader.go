@@ -56,6 +56,8 @@ type Engine struct {
 	mu        sync.RWMutex
 	running   bool
 	quit      chan struct{}
+	started   chan struct{} // closed by Start
+	stopOnce  sync.Once
 
 	// Daily P&L tracking
 	dailyPnL      float64
@@ -91,6 +93,7 @@ func NewEngine(ex exchange.Exchange, bus *eventbus.EventBus, risk RiskConfig, re
 		notifier:      n,
 		positions:     make(map[string]*ManagedPosition),
 		quit:          make(chan struct{}),
+		started:       make(chan struct{}),
 		dailyReset:    time.Now().Truncate(24 * time.Hour),
 		initialEquity: 0,
 		peakEquity:    0,
@@ -145,7 +148,9 @@ func (e *Engine) Start() error {
 					TakeProfit: takeProfit,
 					OrderID:    orderID,
 				}
+				e.mu.Lock()
 				e.positions[pair] = mp
+				e.mu.Unlock()
 			}
 			if len(e.positions) > 0 {
 				log.Info().Int("count", len(e.positions)).Msg("Restored positions from repository")
@@ -158,17 +163,16 @@ func (e *Engine) Start() error {
 	if err != nil {
 		return fmt.Errorf("get balance: %w", err)
 	}
-	for _, b := range balances {
-		if b.Currency == "USDT" {
-			e.initialEquity = b.Total
-			e.peakEquity = b.Total
-			break
-		}
-	}
+	equity, _ := usdtEquity(balances)
 
+	e.mu.Lock()
+	e.initialEquity = equity
+	e.peakEquity = equity
 	e.running = true
+	e.mu.Unlock()
+	close(e.started)
 	log.Info().
-		Float64("equity", e.initialEquity).
+		Float64("equity", equity).
 		Msg("Trading engine started")
 
 	go e.run()
@@ -176,12 +180,33 @@ func (e *Engine) Start() error {
 	return nil
 }
 
-// Stop gracefully shuts down the engine.
+// Stop gracefully shuts down the engine. It is safe to call more than once:
+// the drawdown check and process shutdown may both do so.
 func (e *Engine) Stop() {
-	e.running = false
-	close(e.quit)
-	e.manager.StopAll()
-	log.Info().Msg("Trading engine stopped")
+	e.stopOnce.Do(func() {
+		e.mu.Lock()
+		e.running = false
+		e.mu.Unlock()
+		close(e.quit)
+		e.manager.StopAll()
+		log.Info().Msg("Trading engine stopped")
+	})
+}
+
+func (e *Engine) isRunning() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.running
+}
+
+// usdtEquity finds the USDT total; ok is false when USDT is not listed.
+func usdtEquity(balances []exchange.Balance) (total float64, ok bool) {
+	for _, b := range balances {
+		if b.Currency == "USDT" {
+			return b.Total, true
+		}
+	}
+	return 0, false
 }
 
 // run is the main event loop.
@@ -212,8 +237,16 @@ func (e *Engine) consumeSignals(s strategy.Strategy) {
 		return
 	}
 
+	// Strategies may emit during Init, before the engine starts. Those signals
+	// wait in the channel until then.
+	select {
+	case <-e.started:
+	case <-e.quit:
+		return
+	}
+
 	for sig := range sp.Signals() {
-		if !e.running {
+		if !e.isRunning() {
 			return
 		}
 		e.processSignal(sig)
@@ -248,20 +281,36 @@ func (e *Engine) processSignal(sig strategy.TradeSignal) {
 
 // checkPreTrade validates a signal against risk rules.
 func (e *Engine) checkPreTrade(sig strategy.TradeSignal) bool {
-	if e.dailyPnL <= -e.risk.MaxDailyLoss {
+	// Limits restrict new exposure. A close must always go through, above all
+	// once a loss limit has been hit.
+	if sig.Action == strategy.ActionCloseLong || sig.Action == strategy.ActionCloseShort {
+		return true
+	}
+
+	e.mu.RLock()
+	openCount := len(e.positions)
+	pos, adding := e.positions[sig.Pair]
+	held := 0.0
+	if adding {
+		held = pos.Amount * pos.EntryPrice
+	}
+	dailyPnL := e.dailyPnL
+	e.mu.RUnlock()
+
+	if dailyPnL <= -e.risk.MaxDailyLoss {
 		log.Warn().
-			Float64("daily_loss", e.dailyPnL).
+			Float64("daily_loss", dailyPnL).
 			Float64("max_loss", e.risk.MaxDailyLoss).
 			Msg("Daily loss limit reached")
 		return false
 	}
 
-	e.mu.RLock()
-	openCount := len(e.positions)
-	e.mu.RUnlock()
-
 	if sig.Action == strategy.ActionBuy || sig.Action == strategy.ActionSell {
-		if openCount >= e.risk.MaxOpenPositions {
+		if adding && pos.Side != entrySide(sig.Action) {
+			log.Warn().Str("pair", sig.Pair).Msg("Opposite position already open")
+			return false
+		}
+		if !adding && openCount >= e.risk.MaxOpenPositions {
 			log.Warn().
 				Int("open", openCount).
 				Int("max", e.risk.MaxOpenPositions).
@@ -270,7 +319,7 @@ func (e *Engine) checkPreTrade(sig strategy.TradeSignal) bool {
 		}
 	}
 
-	cost := sig.Amount * sig.Price
+	cost := held + sig.Amount*sig.Price
 	if cost > e.risk.MaxPositionSize {
 		log.Warn().
 			Float64("cost", cost).
@@ -297,12 +346,16 @@ func (e *Engine) checkPreTrade(sig strategy.TradeSignal) bool {
 	return true
 }
 
-// openPosition places a real order.
-func (e *Engine) openPosition(sig strategy.TradeSignal) {
-	side := exchange.Buy
-	if sig.Action == strategy.ActionSell {
-		side = exchange.Sell
+func entrySide(a strategy.SignalAction) exchange.OrderSide {
+	if a == strategy.ActionSell {
+		return exchange.Sell
 	}
+	return exchange.Buy
+}
+
+// openPosition places a real order, adding to an existing position if any.
+func (e *Engine) openPosition(sig strategy.TradeSignal) {
+	side := entrySide(sig.Action)
 
 	if okxEx, ok := e.exchange.(*okx.OKXExchange); ok {
 		if err := okxEx.SetLeverage(sig.Pair, e.risk.DefaultLeverage, "isolated"); err != nil {
@@ -347,8 +400,21 @@ func (e *Engine) openPosition(sig strategy.TradeSignal) {
 	}
 
 	e.mu.Lock()
+	if prev, ok := e.positions[sig.Pair]; ok && prev.Side == side {
+		pos.Amount += prev.Amount
+		pos.EntryPrice = (prev.EntryPrice*prev.Amount + sig.Price*sig.Amount) / pos.Amount
+		pos.OpenTime = prev.OpenTime
+	}
 	e.positions[sig.Pair] = pos
 	e.mu.Unlock()
+
+	if e.repo != nil {
+		if err := e.repo.SavePosition(&exchange.Position{
+			Pair: pos.Pair, Side: pos.Side, Size: pos.Amount, EntryPrice: pos.EntryPrice, Timestamp: pos.OpenTime,
+		}, pos.Strategy, pos.OrderID, pos.StopLoss, pos.TakeProfit); err != nil {
+			log.Error().Err(err).Str("pair", pos.Pair).Msg("Failed to save position")
+		}
+	}
 
 	log.Info().
 		Str("pair", sig.Pair).
@@ -367,16 +433,13 @@ func (e *Engine) openPosition(sig strategy.TradeSignal) {
 
 // closePositionFromSignal closes a position based on signal.
 func (e *Engine) closePositionFromSignal(sig strategy.TradeSignal) {
-	e.mu.Lock()
+	e.mu.RLock()
 	pos, exists := e.positions[sig.Pair]
+	e.mu.RUnlock()
 	if !exists {
-		e.mu.Unlock()
 		log.Warn().Str("pair", sig.Pair).Msg("No position to close")
 		return
 	}
-	delete(e.positions, sig.Pair)
-	e.mu.Unlock()
-
 	closeSide := exchange.Sell
 	if pos.Side == exchange.Sell {
 		closeSide = exchange.Buy
@@ -402,7 +465,13 @@ func (e *Engine) closePositionFromSignal(sig strategy.TradeSignal) {
 		pnl = (pos.EntryPrice - sig.Price) * pos.Amount
 	}
 
+	// Only forget the position once the close order is accepted, so a failed
+	// close can be retried.
+	e.mu.Lock()
+	delete(e.positions, sig.Pair)
 	e.dailyPnL += pnl
+	dailyPnL := e.dailyPnL
+	e.mu.Unlock()
 
 	// Delete position from repository
 	if e.repo != nil {
@@ -414,7 +483,7 @@ func (e *Engine) closePositionFromSignal(sig strategy.TradeSignal) {
 	log.Info().
 		Str("pair", sig.Pair).
 		Float64("pnl", pnl).
-		Float64("daily_pnl", e.dailyPnL).
+		Float64("daily_pnl", dailyPnL).
 		Msg("Position closed")
 
 	if e.bus != nil {
@@ -436,22 +505,22 @@ func (e *Engine) checkRiskLimits() {
 		return
 	}
 
-	equity := 0.0
-	for _, b := range balances {
-		if b.Currency == "USDT" {
-			equity = b.Total
-			break
-		}
+	equity, ok := usdtEquity(balances)
+	if !ok {
+		// Missing data is not a 100% drawdown
+		log.Warn().Msg("USDT balance missing from response, skipping drawdown check")
+		return
 	}
 
+	e.mu.Lock()
 	if equity > e.peakEquity {
 		e.peakEquity = equity
 	}
-
 	drawdown := 0.0
 	if e.peakEquity > 0 {
 		drawdown = (e.peakEquity - equity) / e.peakEquity * 100
 	}
+	e.mu.Unlock()
 
 	if drawdown > e.risk.MaxDrawdownPct {
 		log.Error().
@@ -466,6 +535,8 @@ func (e *Engine) checkRiskLimits() {
 
 // resetDailyPnL resets daily PnL at midnight.
 func (e *Engine) resetDailyPnL() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	now := time.Now().Truncate(24 * time.Hour)
 	if now.After(e.dailyReset) {
 		log.Info().Float64("yesterday_pnl", e.dailyPnL).Msg("Daily PnL reset")

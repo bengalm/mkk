@@ -51,6 +51,7 @@ type TradeRecord struct {
 
 // Engine runs backtests.
 type Engine struct {
+	initial    float64
 	balance    float64
 	position   *simPosition
 	trades     []TradeRecord
@@ -69,6 +70,7 @@ type simPosition struct {
 // NewEngine creates a new backtest engine.
 func NewEngine(initialBalance float64) *Engine {
 	return &Engine{
+		initial:   initialBalance,
 		balance:   initialBalance,
 		peakValue: initialBalance,
 		trades:    make([]TradeRecord, 0),
@@ -81,23 +83,44 @@ func (e *Engine) Run(candles []exchange.Candle, s strategy.Strategy) *Result {
 		return nil
 	}
 
-	s.Init(make(map[string]interface{}), &mockExchange{}, nil)
+	ex := &mockExchange{last: candles[0].Close}
+	config := map[string]interface{}{}
+	if candles[0].Pair != "" {
+		config["pair"] = candles[0].Pair // strategies ignore other pairs
+	}
+	if err := s.Init(config, ex, nil); err != nil {
+		log.Error().Err(err).Str("strategy", s.Name()).Msg("Backtest: strategy init failed")
+		return nil
+	}
+	defer s.Stop()
 
-	// Create a goroutine to consume signals from the strategy
-	sigDone := make(chan struct{})
-	go func() {
-		defer close(sigDone)
-		// Try to get signal channel via type assertion on concrete types
-		// Backtest will process signals via OnCandle callbacks
-	}()
+	var signals <-chan strategy.TradeSignal
+	if sp, ok := s.(interface {
+		Signals() <-chan strategy.TradeSignal
+	}); ok {
+		signals = sp.Signals()
+	}
+	drain := func(ts time.Time) {
+		for {
+			select {
+			case sig := <-signals:
+				e.processSignal(sig, ts)
+			default:
+				return
+			}
+		}
+	}
+	drain(candles[0].Timestamp)
 
 	for i, candle := range candles {
+		ex.last = candle.Close
 		s.OnCandle(candle)
 		s.OnTick(exchange.Ticker{
 			Pair:      candle.Pair,
 			Last:      candle.Close,
 			Timestamp: candle.Timestamp,
 		})
+		drain(candle.Timestamp)
 
 		// Update peak and drawdown
 		currentValue := e.portfolioValue(candle.Close)
@@ -125,41 +148,43 @@ func (e *Engine) Run(candles []exchange.Candle, s strategy.Strategy) *Result {
 		e.closePosition(lastPrice, candles[len(candles)-1].Timestamp, "backtest end")
 	}
 
-	<-sigDone
 	return e.buildResult(s.Name(), candles)
 }
 
 func (e *Engine) processSignal(sig strategy.TradeSignal, ts time.Time) {
 	switch sig.Action {
 	case strategy.ActionBuy:
-		if e.position != nil {
-			return // already in position
-		}
-		cost := sig.Amount * sig.Price
-		if cost > e.balance {
-			sig.Amount = e.balance / sig.Price * 0.99 // leave margin
-		}
-		e.position = &simPosition{
-			Side:       exchange.Buy,
-			EntryPrice: sig.Price,
-			Amount:     sig.Amount,
-		}
-		e.balance -= sig.Amount * sig.Price
+		e.openPosition(exchange.Buy, sig)
 
 	case strategy.ActionSell:
-		if e.position != nil {
-			return
-		}
-		e.position = &simPosition{
-			Side:       exchange.Sell,
-			EntryPrice: sig.Price,
-			Amount:     sig.Amount,
-		}
-		e.balance -= sig.Amount * sig.Price
+		e.openPosition(exchange.Sell, sig)
 
 	case strategy.ActionCloseLong, strategy.ActionCloseShort:
 		e.closePosition(sig.Price, ts, sig.Reason)
 	}
+}
+
+// openPosition opens a position or adds to one on the same side, capped by the
+// available balance.
+func (e *Engine) openPosition(side exchange.OrderSide, sig strategy.TradeSignal) {
+	if sig.Price <= 0 || (e.position != nil && e.position.Side != side) {
+		return
+	}
+	amount := sig.Amount
+	if amount*sig.Price > e.balance {
+		amount = e.balance / sig.Price * 0.99 // leave margin
+	}
+	if amount <= 0 {
+		return
+	}
+	e.balance -= amount * sig.Price
+	if e.position == nil {
+		e.position = &simPosition{Side: side, EntryPrice: sig.Price, Amount: amount}
+		return
+	}
+	total := e.position.Amount + amount
+	e.position.EntryPrice = (e.position.EntryPrice*e.position.Amount + sig.Price*amount) / total
+	e.position.Amount = total
 }
 
 func (e *Engine) closePosition(price float64, ts time.Time, reason string) {
@@ -174,7 +199,7 @@ func (e *Engine) closePosition(price float64, ts time.Time, reason string) {
 		pnl = (e.position.EntryPrice - price) * e.position.Amount
 	}
 
-	e.balance += e.position.Amount*price + pnl
+	e.balance += e.position.Amount*e.position.EntryPrice + pnl
 
 	trade := TradeRecord{
 		Time:    ts,
@@ -229,7 +254,7 @@ func (e *Engine) buildResult(name string, candles []exchange.Candle) *Result {
 		profitFactor = e.totalGain / e.totalLoss
 	}
 
-	pnl := e.balance - e.peakValue // simplified
+	pnl := e.balance - e.initial
 
 	pair := ""
 	tf := ""
@@ -244,7 +269,7 @@ func (e *Engine) buildResult(name string, candles []exchange.Candle) *Result {
 		Timeframe:      tf,
 		StartTime:      candles[0].Timestamp,
 		EndTime:        candles[len(candles)-1].Timestamp,
-		InitialBalance: e.peakValue,
+		InitialBalance: e.initial,
 		FinalBalance:   e.balance,
 		TotalTrades:    len(e.trades),
 		WinTrades:      wins,
@@ -276,9 +301,13 @@ func PrintResult(r *Result) {
 }
 
 // mockExchange is a minimal exchange mock for backtesting.
-type mockExchange struct{}
+type mockExchange struct {
+	last float64 // close of the candle being replayed
+}
 
-func (m *mockExchange) GetTicker(pair string) (*exchange.Ticker, error) { return nil, nil }
+func (m *mockExchange) GetTicker(pair string) (*exchange.Ticker, error) {
+	return &exchange.Ticker{Pair: pair, Last: m.last, Bid: m.last, Ask: m.last}, nil
+}
 func (m *mockExchange) GetCandles(req exchange.CandleRequest) ([]exchange.Candle, error) {
 	return nil, nil
 }
@@ -297,7 +326,7 @@ func (m *mockExchange) PlaceOrder(req exchange.OrderRequest) (*exchange.Order, e
 func (m *mockExchange) BatchPlaceOrders(reqs []exchange.OrderRequest) ([]*exchange.Order, error) {
 	out := make([]*exchange.Order, len(reqs))
 	for i := range reqs {
-		out[i] = &exchange.Order{ID: fmt.Sprintf("mock-%d", i), Status: exchange.StatusFilled}
+		out[i] = &exchange.Order{ID: fmt.Sprintf("mock-%d", i), Price: reqs[i].Price, Status: exchange.StatusFilled}
 	}
 	return out, nil
 }

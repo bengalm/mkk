@@ -124,6 +124,11 @@ func paperCmd() *cobra.Command {
 			logger.Init(logLevel, logFormat)
 
 			strategyName := args[0]
+			if strategyName == "grid" {
+				// The grid places orders on the exchange itself instead of
+				// emitting signals, so here it would trade for real.
+				log.Fatal().Msg("grid cannot run in paper mode: it would place REAL orders. Set exchange.testnet: true with demo API keys and use 'mkk trade grid'.")
+			}
 			s, err := strategy.Get(strategyName)
 			if err != nil {
 				log.Fatal().Err(err).Msg("Strategy not found")
@@ -135,6 +140,7 @@ func paperCmd() *cobra.Command {
 			}
 
 			ex := createExchange(cfg)
+			defer ex.Close()
 			bus := eventbus.New()
 			defer bus.Close()
 
@@ -150,17 +156,7 @@ func paperCmd() *cobra.Command {
 			}
 
 			paperEngine := paper.NewPaperEngine(balance, 0.002, 0.001)
-
-			// Init strategy
 			stratConfig := strategyConfig(cfg, strategyName)
-			if err := s.Init(stratConfig, ex, bus); err != nil {
-				log.Fatal().Err(err).Msg("Init strategy")
-			}
-
-			log.Info().
-				Str("strategy", strategyName).
-				Float64("balance", balance).
-				Msg("Paper trading started")
 
 			// Subscribe to strategy signals
 			pair := strategy.GetStringParam(stratConfig, "pair", "BTC-USDT")
@@ -173,29 +169,52 @@ func paperCmd() *cobra.Command {
 				}
 				switch sig.Action {
 				case strategy.ActionBuy:
-					paperEngine.OpenPosition(sig.Pair, exchange.Buy, sig.Amount, sig.Price, sig.StopLoss, sig.TakeProfit)
+					if _, err := paperEngine.OpenPosition(sig.Pair, exchange.Buy, sig.Amount, sig.Price, sig.StopLoss, sig.TakeProfit); err != nil {
+						log.Warn().Err(err).Msg("Paper: open rejected")
+						return
+					}
 					if n != nil {
 						n.NotifyTrade(sig.Pair, "buy", sig.Price, sig.Amount)
 					}
 				case strategy.ActionSell:
-					paperEngine.OpenPosition(sig.Pair, exchange.Sell, sig.Amount, sig.Price, sig.StopLoss, sig.TakeProfit)
+					if _, err := paperEngine.OpenPosition(sig.Pair, exchange.Sell, sig.Amount, sig.Price, sig.StopLoss, sig.TakeProfit); err != nil {
+						log.Warn().Err(err).Msg("Paper: open rejected")
+						return
+					}
 					if n != nil {
 						n.NotifyTrade(sig.Pair, "sell", sig.Price, sig.Amount)
 					}
 				case strategy.ActionCloseLong, strategy.ActionCloseShort:
-					paperEngine.ClosePosition(sig.Pair, sig.Price)
+					closed, err := paperEngine.ClosePosition(sig.Pair, sig.Price)
+					if err != nil {
+						log.Warn().Err(err).Msg("Paper: close rejected")
+						return
+					}
 					if n != nil {
-						n.NotifyPnL(sig.Pair, 0) // approximate
+						n.NotifyPnL(sig.Pair, closed.PnL)
 					}
 				}
 			})
 
-			err = ex.SubscribeCandles(pair, timeframe, func(c exchange.Candle) {
-				s.OnCandle(c)
-				s.OnTick(exchange.Ticker{Pair: pair, Last: c.Close, Timestamp: c.Timestamp})
-			})
-			if err != nil {
+			// Init after subscribing: strategies may emit signals from Init
+			if err := s.Init(stratConfig, ex, bus); err != nil {
+				log.Fatal().Err(err).Msg("Init strategy")
+			}
+
+			log.Info().
+				Str("strategy", strategyName).
+				Float64("balance", balance).
+				Msg("Paper trading started")
+
+			if err := ex.SubscribeCandles(pair, timeframe, s.OnCandle); err != nil {
 				log.Fatal().Err(err).Msg("Subscribe candles")
+			}
+			// Candles arrive once per bar; stop-loss and take-profit need ticks
+			if err := ex.SubscribeTicker(pair, func(t exchange.Ticker) {
+				paperEngine.UpdateTicker(t)
+				s.OnTick(t)
+			}); err != nil {
+				log.Fatal().Err(err).Msg("Subscribe ticker")
 			}
 
 			// Start web dashboard in background
@@ -238,6 +257,7 @@ func tradeCmd() *cobra.Command {
 			}
 
 			ex := createExchange(cfg)
+			defer ex.Close()
 			bus := eventbus.New()
 			defer bus.Close()
 
@@ -272,7 +292,7 @@ func tradeCmd() *cobra.Command {
 			}
 
 			// Subscribe to strategy signals for notifications
-		bus.Subscribe(eventbus.TopicStrategy, func(e eventbus.Event) {
+			bus.Subscribe(eventbus.TopicStrategy, func(e eventbus.Event) {
 				notif, ok := e.Payload.(grid.GridNotification)
 				if !ok {
 					return
@@ -284,7 +304,7 @@ func tradeCmd() *cobra.Command {
 						emoji = "🟢"
 					case "fill_close":
 						emoji = "🔴"
-					case "stop_loss", "emergency":
+					case "stop_loss", "emergency", "emergency_failed":
 						emoji = "🚨"
 					case "trend_change":
 						emoji = "🔄"
@@ -302,7 +322,7 @@ func tradeCmd() *cobra.Command {
 				}
 			})
 
-		if err := engine.Start(); err != nil {
+			if err := engine.Start(); err != nil {
 				log.Fatal().Err(err).Msg("Start engine")
 			}
 
@@ -312,12 +332,12 @@ func tradeCmd() *cobra.Command {
 			pair := strategy.GetStringParam(stratConfig, "pair", "BTC-USDT")
 			timeframe := strategy.GetStringParam(stratConfig, "timeframe", "1h")
 
-			_ = ex.SubscribeCandles(pair, timeframe, func(c exchange.Candle) {
-				s.OnCandle(c)
-			})
-			_ = ex.SubscribeTicker(pair, func(t exchange.Ticker) {
-				s.OnTick(t)
-			})
+			if err := ex.SubscribeCandles(pair, timeframe, s.OnCandle); err != nil {
+				log.Error().Err(err).Msg("Subscribe candles failed: trend and volatility checks are OFF")
+			}
+			if err := ex.SubscribeTicker(pair, s.OnTick); err != nil {
+				log.Error().Err(err).Msg("Subscribe ticker failed: stop-loss checks are OFF")
+			}
 
 			// Subscribe to order fills via private WS
 			if err := ex.SubscribeOrders(func(trade exchange.Trade) {

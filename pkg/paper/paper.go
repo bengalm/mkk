@@ -73,8 +73,9 @@ func (p *PaperEngine) OpenPosition(pair string, side exchange.OrderSide, amount,
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if _, exists := p.positions[pair]; exists {
-		return nil, fmt.Errorf("already have position on %s", pair)
+	existing := p.positions[pair]
+	if existing != nil && existing.Side != side {
+		return nil, fmt.Errorf("opposite position already open on %s", pair)
 	}
 
 	// Apply slippage
@@ -108,14 +109,20 @@ func (p *PaperEngine) OpenPosition(pair string, side exchange.OrderSide, amount,
 	}
 
 	p.balance -= cost + fee
-	p.positions[pair] = &PaperPosition{
-		Pair:       pair,
-		Side:       side,
-		EntryPrice: fillPrice,
-		Amount:     amount,
-		OpenTime:   time.Now(),
-		StopLoss:   stopLoss,
-		TakeProfit: takeProfit,
+	if existing != nil { // adding, e.g. DCA: average the entry
+		total := existing.Amount + amount
+		existing.EntryPrice = (existing.EntryPrice*existing.Amount + cost) / total
+		existing.Amount = total
+	} else {
+		p.positions[pair] = &PaperPosition{
+			Pair:       pair,
+			Side:       side,
+			EntryPrice: fillPrice,
+			Amount:     amount,
+			OpenTime:   time.Now(),
+			StopLoss:   stopLoss,
+			TakeProfit: takeProfit,
+		}
 	}
 
 	p.trades = append(p.trades, trade)
@@ -129,6 +136,15 @@ func (p *PaperEngine) OpenPosition(pair string, side exchange.OrderSide, amount,
 		Msg("Paper: position opened")
 
 	return &trade, nil
+}
+
+// closeProceeds is what closing returns before fees: the entry cost taken when
+// opening, plus the profit. For a short that is not amount × exit price.
+func closeProceeds(pos *PaperPosition, exitPrice float64) float64 {
+	if pos.Side == exchange.Sell {
+		return pos.Amount * (2*pos.EntryPrice - exitPrice)
+	}
+	return pos.Amount * exitPrice
 }
 
 // ClosePosition closes a simulated position.
@@ -175,7 +191,7 @@ func (p *PaperEngine) ClosePosition(pair string, price float64) (*PaperTrade, er
 		Balance:   p.balance,
 	}
 
-	p.balance += cost - fee
+	p.balance += closeProceeds(pos, fillPrice) - fee
 	delete(p.positions, pair)
 
 	p.trades = append(p.trades, trade)
@@ -252,7 +268,7 @@ func (p *PaperEngine) CheckTPSL(currentPrices map[string]float64) []PaperTrade {
 				Balance:   p.balance,
 			}
 
-			p.balance += cost - fee
+			p.balance += closeProceeds(pos, fillPrice) - fee
 			delete(p.positions, pair)
 			p.trades = append(p.trades, trade)
 			results = append(results, trade)

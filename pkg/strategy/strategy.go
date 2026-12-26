@@ -87,6 +87,9 @@ func (b *BaseStrategy) IsActive() bool {
 func (b *BaseStrategy) Stop() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !b.active {
+		return
+	}
 	b.active = false
 	close(b.signals)
 }
@@ -103,11 +106,17 @@ func (b *BaseStrategy) Signals() <-chan TradeSignal { return b.signals }
 // EmitSignal publishes a trade signal.
 func (b *BaseStrategy) EmitSignal(signal TradeSignal) {
 	signal.Strategy = b.name
+	b.mu.RLock() // Stop closes the channel; sending after that would panic
+	if !b.active {
+		b.mu.RUnlock()
+		return
+	}
 	select {
 	case b.signals <- signal:
 	default:
 		log.Warn().Str("strategy", b.name).Msg("signal channel full, dropping")
 	}
+	b.mu.RUnlock()
 	if b.bus != nil {
 		b.bus.Publish(eventbus.TopicStrategy, signal)
 	}
@@ -124,6 +133,11 @@ func GetFloatParam(config map[string]interface{}, key string, defaultVal float64
 		return v
 	case int:
 		return float64(v)
+	case bool: // e.g. rsi "long_short: false"
+		if v {
+			return 1
+		}
+		return 0
 	case string:
 		var f float64
 		fmt.Sscanf(v, "%f", &f)

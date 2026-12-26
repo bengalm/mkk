@@ -2,7 +2,6 @@ package okx
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,8 +20,6 @@ import (
 const (
 	baseURLLive    = "https://www.okx.com"
 	baseURLTestnet = "https://www.okx.com" // demo uses same URL with header
-	wsURLLive      = "wss://ws.okx.com:8443/ws/v5/public"
-	wsURLPrivate   = "wss://ws.okx.com:8443/ws/v5/private"
 )
 
 // Config holds OKX-specific configuration.
@@ -37,12 +34,12 @@ type Config struct {
 type OKXExchange struct {
 	config      Config
 	httpClient  *http.Client
-	wsConn      *websocket.Conn        // public WS
+	wsPublic    *wsStream              // tickers, order books
+	wsBusiness  *wsStream              // candles (OKX only serves them here)
 	wsPrivConn  *websocket.Conn        // private WS
-	wsMu        sync.Mutex
+	closeOnce   sync.Once
 	wsPrivMu      sync.Mutex
 	simulated     string                 // "1" for demo trading
-	handlers      map[string]func(json.RawMessage) // public WS channel→handler
 	orderHandlers   []func(exchange.Trade)            // private WS order fill handlers
 	orderMu         sync.Mutex                         // protects orderHandlers + dispatchedOrders
 	dispatchedOrders map[string]bool                   // dedup: orderID → dispatched
@@ -57,6 +54,7 @@ func New(cfg Config) (*OKXExchange, error) {
 	if err := ValidateAPIKey(cfg.APIKey, cfg.SecretKey, cfg.Passphrase); err != nil {
 		return nil, fmt.Errorf("validate OKX credentials: %w", err)
 	}
+	done := make(chan struct{})
 	return &OKXExchange{
 		config:     cfg,
 		httpClient: &http.Client{
@@ -68,9 +66,10 @@ func New(cfg Config) (*OKXExchange, error) {
 			}
 			return "0"
 		}(),
-		handlers:          make(map[string]func(json.RawMessage)),
+		wsPublic:          newWSStream("public", wsURL(cfg.Testnet, "public"), done),
+		wsBusiness:        newWSStream("business", wsURL(cfg.Testnet, "business"), done),
 		dispatchedOrders:  make(map[string]bool),
-		wsDone:            make(chan struct{}),
+		wsDone:            done,
 	}, nil
 }
 
@@ -81,8 +80,33 @@ type OKXResponse struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// request makes a signed HTTP request to OKX.
+// request makes a signed HTTP request to OKX and returns the data array.
 func (o *OKXExchange) request(method, path string, body interface{}) (json.RawMessage, error) {
+	resp, err := o.do(method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Code != "0" {
+		return nil, resp.err()
+	}
+	return resp.Data, nil
+}
+
+// err describes a failed response, including the per-item reason when OKX
+// only reports a generic "All operations failed" at the top level.
+func (r *OKXResponse) err() error {
+	var items []struct {
+		SCode string `json:"sCode"`
+		SMsg  string `json:"sMsg"`
+	}
+	if json.Unmarshal(r.Data, &items) == nil && len(items) > 0 && items[0].SCode != "" {
+		return fmt.Errorf("OKX error: code=%s msg=%s (sCode=%s sMsg=%s)", r.Code, r.Msg, items[0].SCode, items[0].SMsg)
+	}
+	return fmt.Errorf("OKX error: code=%s msg=%s", r.Code, r.Msg)
+}
+
+// do sends a signed request and decodes the envelope without judging its code.
+func (o *OKXExchange) do(method, path string, body interface{}) (*OKXResponse, error) {
 	var bodyBytes []byte
 	var err error
 	if body != nil {
@@ -122,11 +146,7 @@ func (o *OKXExchange) request(method, path string, body interface{}) (json.RawMe
 		return nil, fmt.Errorf("parse response: %w (body: %s)", err, string(data))
 	}
 
-	if okxResp.Code != "0" {
-		return nil, fmt.Errorf("OKX error: code=%s msg=%s", okxResp.Code, okxResp.Msg)
-	}
-
-	return okxResp.Data, nil
+	return &okxResp, nil
 }
 
 // GetTicker fetches current ticker for a pair.
@@ -171,7 +191,7 @@ func (o *OKXExchange) GetTicker(pair string) (*exchange.Ticker, error) {
 // GetCandles fetches OHLCV candle data.
 func (o *OKXExchange) GetCandles(req exchange.CandleRequest) ([]exchange.Candle, error) {
 	instID := convertPair(req.Pair)
-	bar := req.Timeframe
+	bar := normalizeBar(req.Timeframe)
 	path := fmt.Sprintf("/api/v5/market/candles?instId=%s&bar=%s", instID, bar)
 	if req.Limit > 0 {
 		path += fmt.Sprintf("&limit=%d", req.Limit)
@@ -195,6 +215,7 @@ func (o *OKXExchange) GetCandles(req exchange.CandleRequest) ([]exchange.Candle,
 		}
 		ts, _ := strconv.ParseInt(fmt.Sprintf("%v", rc[0]), 10, 64)
 		candles = append(candles, exchange.Candle{
+			Pair:      req.Pair,
 			Timestamp: time.UnixMilli(ts),
 			Open:      parseFloat(fmt.Sprintf("%v", rc[1])),
 			High:      parseFloat(fmt.Sprintf("%v", rc[2])),
@@ -473,16 +494,32 @@ func (o *OKXExchange) PlaceOrder(req exchange.OrderRequest) (*exchange.Order, er
 	}, nil
 }
 
-// BatchPlaceOrders places up to 20 orders in a single API call.
+// maxBatchOrders is OKX's per-request limit for batch-orders.
+const maxBatchOrders = 20
+
+// BatchPlaceOrders places orders in chunks of maxBatchOrders. Individually
+// rejected orders are logged and omitted. If a chunk fails as a whole, the
+// orders already placed are returned together with the error.
 func (o *OKXExchange) BatchPlaceOrders(reqs []exchange.OrderRequest) ([]*exchange.Order, error) {
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	// OKX allows max 20 orders per batch
-	if len(reqs) > 20 {
-		reqs = reqs[:20]
+	out := make([]*exchange.Order, 0, len(reqs))
+	for start := 0; start < len(reqs); start += maxBatchOrders {
+		end := start + maxBatchOrders
+		if end > len(reqs) {
+			end = len(reqs)
+		}
+		placed, err := o.placeBatch(reqs[start:end])
+		out = append(out, placed...)
+		if err != nil {
+			return out, err
+		}
 	}
+	return out, nil
+}
 
+func (o *OKXExchange) placeBatch(reqs []exchange.OrderRequest) ([]*exchange.Order, error) {
 	orders := make([]map[string]interface{}, 0, len(reqs))
 	for _, req := range reqs {
 		instID := convertPair(req.Pair)
@@ -516,7 +553,7 @@ func (o *OKXExchange) BatchPlaceOrders(reqs []exchange.OrderRequest) ([]*exchang
 		orders = append(orders, item)
 	}
 
-	data, err := o.request("POST", "/api/v5/trade/batch-orders", orders)
+	resp, err := o.do("POST", "/api/v5/trade/batch-orders", orders)
 	if err != nil {
 		return nil, fmt.Errorf("batch order failed: %w", err)
 	}
@@ -527,8 +564,13 @@ func (o *OKXExchange) BatchPlaceOrders(reqs []exchange.OrderRequest) ([]*exchang
 		SCode   string `json:"sCode"`
 		SMsg    string `json:"sMsg"`
 	}
-	if err := json.Unmarshal(data, &results); err != nil {
-		return nil, fmt.Errorf("parse batch response: %w", err)
+	if err := json.Unmarshal(resp.Data, &results); err != nil {
+		return nil, fmt.Errorf("parse batch response: code=%s msg=%s: %w", resp.Code, resp.Msg, err)
+	}
+	// A non-zero code with per-order results means some or all were rejected.
+	// The accepted ones are live, so they must be reported, not dropped.
+	if resp.Code != "0" && len(results) != len(reqs) {
+		return nil, fmt.Errorf("batch order failed: %w", resp.err())
 	}
 
 	out := make([]*exchange.Order, 0, len(results))
@@ -581,7 +623,7 @@ func (o *OKXExchange) GetOrder(pair, orderID string) (*exchange.Order, error) {
 		OrdType  string `json:"ordType"`
 		Px       string `json:"px"`
 		Sz       string `json:"sz"`
-		FillSz   string `json:"fillSz"`
+		FillSz   string `json:"accFillSz"`
 		State    string `json:"state"`
 		CTime    string `json:"cTime"`
 	}
@@ -626,7 +668,7 @@ func (o *OKXExchange) GetOpenOrders(pair string) ([]exchange.Order, error) {
 		OrdType string `json:"ordType"`
 		Px      string `json:"px"`
 		Sz      string `json:"sz"`
-		FillSz  string `json:"fillSz"`
+		FillSz  string `json:"accFillSz"`
 		State   string `json:"state"`
 		CTime   string `json:"cTime"`
 	}
@@ -656,8 +698,8 @@ func (o *OKXExchange) GetOpenOrders(pair string) ([]exchange.Order, error) {
 // SubscribeTicker subscribes to real-time ticker updates via WebSocket.
 func (o *OKXExchange) SubscribeTicker(pair string, handler func(exchange.Ticker)) error {
 	instID := convertPair(pair)
-	return o.subscribePublic("tickers", instID, func(data json.RawMessage) {
-		var tick struct {
+	return o.wsPublic.subscribe("tickers", instID, func(data json.RawMessage) {
+		var ticks []struct {
 			InstID  string `json:"instId"`
 			BidPx   string `json:"bidPx"`
 			AskPx   string `json:"askPx"`
@@ -667,9 +709,11 @@ func (o *OKXExchange) SubscribeTicker(pair string, handler func(exchange.Ticker)
 			Vol24h  string `json:"vol24h"`
 			TS      string `json:"ts"`
 		}
-		if err := json.Unmarshal(data, &tick); err != nil {
+		if err := json.Unmarshal(data, &ticks); err != nil || len(ticks) == 0 {
+			log.Warn().Err(err).Str("pair", pair).Msg("OKX WS: bad ticker payload")
 			return
 		}
+		tick := ticks[len(ticks)-1]
 		ts, _ := strconv.ParseInt(tick.TS, 10, 64)
 		handler(exchange.Ticker{
 			Pair:      pair,
@@ -684,35 +728,39 @@ func (o *OKXExchange) SubscribeTicker(pair string, handler func(exchange.Ticker)
 	})
 }
 
-// SubscribeCandles subscribes to real-time candle updates.
+// SubscribeCandles calls handler once for every completed candle. OKX also
+// pushes the still-forming candle several times a second; those are skipped.
 func (o *OKXExchange) SubscribeCandles(pair, timeframe string, handler func(exchange.Candle)) error {
-	instID := convertPair(pair)
-	channel := fmt.Sprintf("candle%s", timeframe)
-	return o.subscribePublic(channel, instID, func(data json.RawMessage) {
-		var raw []interface{}
-		if err := json.Unmarshal(data, &raw); err != nil {
+	return o.wsBusiness.subscribe("candle"+normalizeBar(timeframe), convertPair(pair), func(data json.RawMessage) {
+		// Rows are [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]
+		var rows [][]string
+		if err := json.Unmarshal(data, &rows); err != nil {
+			log.Warn().Err(err).Str("pair", pair).Msg("OKX WS: bad candle payload")
 			return
 		}
-		if len(raw) < 6 {
-			return
+		for _, row := range rows {
+			if len(row) < 9 || row[8] != "1" {
+				continue
+			}
+			ts, _ := strconv.ParseInt(row[0], 10, 64)
+			handler(exchange.Candle{
+				Pair:      pair,
+				Timestamp: time.UnixMilli(ts),
+				Open:      parseFloat(row[1]),
+				High:      parseFloat(row[2]),
+				Low:       parseFloat(row[3]),
+				Close:     parseFloat(row[4]),
+				Volume:    parseFloat(row[5]),
+				Timeframe: timeframe,
+			})
 		}
-		ts, _ := strconv.ParseInt(fmt.Sprintf("%v", raw[0]), 10, 64)
-		handler(exchange.Candle{
-			Timestamp: time.UnixMilli(ts),
-			Open:      parseFloat(fmt.Sprintf("%v", raw[1])),
-			High:      parseFloat(fmt.Sprintf("%v", raw[2])),
-			Low:       parseFloat(fmt.Sprintf("%v", raw[3])),
-			Close:     parseFloat(fmt.Sprintf("%v", raw[4])),
-			Volume:    parseFloat(fmt.Sprintf("%v", raw[5])),
-			Timeframe: timeframe,
-		})
 	})
 }
 
 // SubscribeOrderBook subscribes to real-time order book updates.
 func (o *OKXExchange) SubscribeOrderBook(pair string, handler func(exchange.OrderBook)) error {
 	instID := convertPair(pair)
-	return o.subscribePublic("books5", instID, func(data json.RawMessage) {
+	return o.wsPublic.subscribe("books5", instID, func(data json.RawMessage) {
 		var books []struct {
 			Asks [][]string `json:"asks"`
 			Bids [][]string `json:"bids"`
@@ -742,192 +790,27 @@ func (o *OKXExchange) SubscribeOrderBook(pair string, handler func(exchange.Orde
 	})
 }
 
-// subscribePublic connects to OKX public WebSocket and subscribes to a channel.
-// Supports multiple handlers per channel with automatic reconnection.
-func (o *OKXExchange) subscribePublic(channel, instID string, handler func(json.RawMessage)) error {
-	o.wsMu.Lock()
-	defer o.wsMu.Unlock()
-
-	// Store handler by channel+instID key
-	handlerKey := channel + ":" + instID
-	o.handlers[handlerKey] = handler
-
-	if o.wsConn == nil {
-		conn, _, err := websocket.DefaultDialer.Dial(wsURLLive, nil)
-		if err != nil {
-			return fmt.Errorf("connect to OKX public WS: %w", err)
-		}
-		o.wsConn = conn
-
-		// Read loop with reconnection
-		go o.publicWSReadLoop()
-	}
-
-	// Subscribe
-	sub := map[string]interface{}{
-		"op": "subscribe",
-		"args": []map[string]string{
-			{"channel": channel, "instId": instID},
-		},
-	}
-	return o.wsConn.WriteJSON(sub)
-}
-
-// publicWSReadLoop reads messages from public WS and dispatches to handlers.
-func (o *OKXExchange) publicWSReadLoop() {
-	for {
-		select {
-		case <-o.wsDone:
-			return
-		default:
-		}
-
-		_, msg, err := o.wsConn.ReadMessage()
-		if err != nil {
-			log.Warn().Err(err).Msg("OKX public WS disconnected, reconnecting...")
-			o.reconnectPublicWS()
-			continue
-		}
-
-		// Handle ping/pong
-		if string(msg) == "pong" {
-			continue
-		}
-
-		var wsMsg struct {
-			Arg  struct {
-				Channel string `json:"channel"`
-				InstID  string `json:"instId"`
-			} `json:"arg"`
-			Data json.RawMessage `json:"data"`
-		}
-		if err := json.Unmarshal(msg, &wsMsg); err != nil {
-			continue
-		}
-		if wsMsg.Data == nil {
-			continue
-		}
-
-		handlerKey := wsMsg.Arg.Channel + ":" + wsMsg.Arg.InstID
-		o.wsMu.Lock()
-		h, ok := o.handlers[handlerKey]
-		o.wsMu.Unlock()
-		if ok {
-			h(wsMsg.Data)
-		}
-	}
-}
-
-// reconnectPublicWS reconnects the public WebSocket and re-subscribes all channels.
-func (o *OKXExchange) reconnectPublicWS() {
-	o.wsMu.Lock()
-	defer o.wsMu.Unlock()
-
-	for i := 0; i < 5; i++ {
-		conn, _, err := websocket.DefaultDialer.Dial(wsURLLive, nil)
-		if err != nil {
-			log.Error().Err(err).Int("attempt", i+1).Msg("Public WS reconnect failed")
-			time.Sleep(time.Duration(i+1) * 2 * time.Second)
-			continue
-		}
-		o.wsConn = conn
-
-		// Re-subscribe all stored handlers
-		for key, _ := range o.handlers {
-			parts := strings.SplitN(key, ":", 2)
-			if len(parts) != 2 {
-				continue
-			}
-			sub := map[string]interface{}{
-				"op": "subscribe",
-				"args": []map[string]string{
-					{"channel": parts[0], "instId": parts[1]},
-				},
-			}
-			if err := o.wsConn.WriteJSON(sub); err != nil {
-				log.Error().Err(err).Str("key", key).Msg("Re-subscribe failed")
-			}
-		}
-		log.Info().Int("handlers", len(o.handlers)).Msg("Public WS reconnected")
-		return
-	}
-	log.Error().Msg("Public WS reconnect exhausted all retries")
-}
-
-// SubscribeOrders subscribes to private order updates via OKX private WebSocket.
 // SubscribeOrders subscribes to OKX private WS for order fill events.
 func (o *OKXExchange) SubscribeOrders(handler func(exchange.Trade)) error {
 	o.orderMu.Lock()
 	o.orderHandlers = append(o.orderHandlers, handler)
+	first := len(o.orderHandlers) == 1
 	o.orderMu.Unlock()
+	if !first {
+		return nil // loops already running
+	}
 
-	// If private WS already connected, just add handler
-	o.wsPrivMu.Lock()
-	if o.wsPrivConn != nil {
+	// Without fills the grid stops cycling, so a failed connect is retried in
+	// the background. REST reconciliation covers fills in the meantime.
+	conn, err := o.connectPrivate()
+	if err != nil {
+		log.Error().Err(err).Msg("OKX private WS connect failed, retrying in background")
+	} else {
+		log.Info().Msg("OKX private WS authenticated")
+		o.wsPrivMu.Lock()
+		o.wsPrivConn = conn
 		o.wsPrivMu.Unlock()
-		return nil
 	}
-	o.wsPrivMu.Unlock()
-
-	// Dial private WS
-	conn, _, err := websocket.DefaultDialer.Dial(wsURLPrivate, nil)
-	if err != nil {
-		return fmt.Errorf("private WS dial: %w", err)
-	}
-
-	// Login
-	ts := WSTimestamp()
-	sign := Sign(ts, "GET", "/users/self/verify", "", o.config.SecretKey)
-	loginMsg := map[string]interface{}{
-		"op": "login",
-		"args": []map[string]string{
-			{
-				"apiKey":     o.config.APIKey,
-				"passphrase": o.config.Passphrase,
-				"timestamp":  ts,
-				"sign":       sign,
-			},
-		},
-	}
-	if err := conn.WriteJSON(loginMsg); err != nil {
-		conn.Close()
-		return fmt.Errorf("WS login write: %w", err)
-	}
-
-	// Wait for login response
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	_, msg, err := conn.ReadMessage()
-	if err != nil {
-		conn.Close()
-		return fmt.Errorf("WS login read: %w", err)
-	}
-	var loginResp struct {
-		Event string `json:"event"`
-		Msg   string `json:"msg"`
-	}
-	json.Unmarshal(msg, &loginResp)
-	if loginResp.Event == "error" {
-		conn.Close()
-		return fmt.Errorf("WS login failed: %s", loginResp.Msg)
-	}
-	log.Info().Msg("OKX private WS authenticated")
-
-	// Subscribe to orders + account channels
-	subMsg := map[string]interface{}{
-		"op": "subscribe",
-		"args": []map[string]string{
-			{"channel": "orders", "instType": "SWAP"},
-			{"channel": "account"},
-		},
-	}
-	if err := conn.WriteJSON(subMsg); err != nil {
-		conn.Close()
-		return fmt.Errorf("WS subscribe orders: %w", err)
-	}
-
-	o.wsPrivMu.Lock()
-	o.wsPrivConn = conn
-	o.wsPrivMu.Unlock()
 
 	// Read loop in goroutine
 	go o.privateWSReadLoop()
@@ -935,7 +818,70 @@ func (o *OKXExchange) SubscribeOrders(handler func(exchange.Trade)) error {
 	// Fill reconciliation loop
 	go o.reconciliationLoop()
 
-	log.Info().Msg("Subscribed to OKX order updates via private WS")
+	return nil
+}
+
+// connectPrivate dials the private WS, logs in and subscribes to order updates.
+func (o *OKXExchange) connectPrivate() (*websocket.Conn, error) {
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL(o.config.Testnet, "private"), nil)
+	if err != nil {
+		return nil, fmt.Errorf("private WS dial: %w", err)
+	}
+	if err := o.loginPrivate(conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (o *OKXExchange) loginPrivate(conn *websocket.Conn) error {
+	conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+
+	ts := WSTimestamp()
+	if err := conn.WriteJSON(map[string]interface{}{
+		"op": "login",
+		"args": []map[string]string{{
+			"apiKey":     o.config.APIKey,
+			"passphrase": o.config.Passphrase,
+			"timestamp":  ts,
+			"sign":       Sign(ts, "GET", "/users/self/verify", "", o.config.SecretKey),
+		}},
+	}); err != nil {
+		return fmt.Errorf("WS login write: %w", err)
+	}
+
+	// OKX may send notices before the login result, so wait for the result itself.
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return fmt.Errorf("WS login read: %w", err)
+		}
+		var resp struct {
+			Event string `json:"event"`
+			Code  string `json:"code"`
+			Msg   string `json:"msg"`
+		}
+		if err := json.Unmarshal(msg, &resp); err != nil {
+			return fmt.Errorf("WS login response: %w", err)
+		}
+		if resp.Event == "error" || (resp.Event == "login" && resp.Code != "0") {
+			return fmt.Errorf("WS login failed: code=%s msg=%s", resp.Code, resp.Msg)
+		}
+		if resp.Event == "login" {
+			break
+		}
+	}
+
+	if err := conn.WriteJSON(map[string]interface{}{
+		"op": "subscribe",
+		"args": []map[string]string{
+			{"channel": "orders", "instType": "SWAP"},
+			{"channel": "account"},
+		},
+	}); err != nil {
+		return fmt.Errorf("WS subscribe orders: %w", err)
+	}
 	return nil
 }
 
@@ -968,13 +914,14 @@ func (o *OKXExchange) privateWSReadLoop() {
 	// Ping goroutine — sends keepalive every 25s
 	pingDone := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(25 * time.Second)
+		ticker := time.NewTicker(wsPingInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
 				o.wsPrivMu.Lock()
 				if o.wsPrivConn != nil {
+					o.wsPrivConn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 					o.wsPrivConn.WriteMessage(websocket.TextMessage, []byte("ping"))
 				}
 				o.wsPrivMu.Unlock()
@@ -998,7 +945,7 @@ func (o *OKXExchange) privateWSReadLoop() {
 		conn := o.wsPrivConn
 		o.wsPrivMu.Unlock()
 		if conn == nil {
-			time.Sleep(time.Second)
+			o.reconnectPrivateWS()
 			continue
 		}
 
@@ -1006,10 +953,11 @@ func (o *OKXExchange) privateWSReadLoop() {
 		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
-			if !isShutdown(o.wsDone) {
-				log.Warn().Err(err).Msg("OKX private WS read error, reconnecting...")
-				o.reconnectPrivateWS()
+			if isShutdown(o.wsDone) {
+				return
 			}
+			log.Warn().Err(err).Msg("OKX private WS read error, reconnecting...")
+			o.reconnectPrivateWS()
 			continue
 		}
 
@@ -1025,13 +973,23 @@ func (o *OKXExchange) privateWSReadLoop() {
 // handlePrivateWSMessage parses and dispatches private WS messages.
 func (o *OKXExchange) handlePrivateWSMessage(msg []byte) {
 	var wsMsg struct {
-		Arg  struct {
+		Event string `json:"event"`
+		Code  string `json:"code"`
+		Msg   string `json:"msg"`
+		Arg   struct {
 			Channel string `json:"channel"`
 		} `json:"arg"`
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(msg, &wsMsg); err != nil {
 		return
+	}
+	if wsMsg.Event == "error" {
+		log.Error().Str("code", wsMsg.Code).Str("msg", wsMsg.Msg).Msg("OKX private WS error event")
+		return
+	}
+	if wsMsg.Data == nil {
+		return // subscribe acks and notices
 	}
 
 	switch wsMsg.Arg.Channel {
@@ -1053,7 +1011,7 @@ func (o *OKXExchange) handleOrderUpdate(data json.RawMessage) {
 		OrdType  string `json:"ordType"`
 		Px       string `json:"px"`
 		Sz       string `json:"sz"`
-		FillSz   string `json:"fillSz"`
+		FillSz   string `json:"accFillSz"`
 		FillPx   string `json:"avgPx"`
 		Fee      string `json:"fee"`
 		FeeCcy   string `json:"feeCcy"`
@@ -1124,6 +1082,10 @@ func (o *OKXExchange) reconciliationLoop() {
 	}
 }
 
+// reconcileOverlapSec re-checks this much already-covered time on every run, as
+// history can lag behind the fill. Repeats are dropped by dispatchFill.
+const reconcileOverlapSec = 600
+
 // reconcileFills queries recent closed orders via REST API and checks for fills we missed.
 func (o *OKXExchange) reconcileFills() {
 	o.reconcileMu.Lock()
@@ -1140,13 +1102,11 @@ func (o *OKXExchange) reconcileFills() {
 	// Query OKX closed orders via REST.
 	// FIX(11-05): after/before params filter results to empty (verified live on
 	// both semantics) — fetch without them and filter client-side by uTime.
-	endpoint := "/api/v5/trade/orders-history-archive?instType=SWAP&limit=20"
+	endpoint := "/api/v5/trade/orders-history-archive?instType=SWAP&limit=100"
 	data, err := o.request("GET", endpoint, nil)
 	if err != nil {
-		log.Debug().Err(err).Msg("Fill reconciliation: REST query failed")
-		o.reconcileMu.Lock()
-		o.lastReconcileTS = now
-		o.reconcileMu.Unlock()
+		// Keep lastReconcileTS so the next run covers this window again.
+		log.Warn().Err(err).Msg("Fill reconciliation: REST query failed")
 		return
 	}
 
@@ -1154,18 +1114,19 @@ func (o *OKXExchange) reconcileFills() {
 		OrdID  string `json:"ordId"`
 		InstID string `json:"instId"`
 		Side   string `json:"side"`
-		Sz     string `json:"sz"`
+		Sz     string `json:"accFillSz"`
 		State  string `json:"state"`
 		AvgPx  string `json:"avgPx"`
+		Fee    string `json:"fee"`
+		FeeCcy string `json:"feeCcy"`
+		PnL    string `json:"pnl"`
 		UTime  string `json:"uTime"`
 	}
 	// FIX(11-05): o.request returns the raw data array, not the wrapped
 	// {code,data} envelope — unmarshal directly into the slice.
 	if err := json.Unmarshal(data, &rows); err != nil {
-		log.Debug().Err(err).Msg("Fill reconciliation: parse failed")
-		o.reconcileMu.Lock()
-		o.lastReconcileTS = now
-		o.reconcileMu.Unlock()
+		// Keep lastReconcileTS so the next run covers this window again.
+		log.Warn().Err(err).Msg("Fill reconciliation: parse failed")
 		return
 	}
 
@@ -1174,7 +1135,7 @@ func (o *OKXExchange) reconcileFills() {
 			continue
 		}
 		uts, _ := strconv.ParseInt(ord.UTime, 10, 64)
-		if lastTS > 0 && uts <= (lastTS-60)*1000 {
+		if lastTS > 0 && uts <= (lastTS-reconcileOverlapSec)*1000 {
 			continue // outside window; lastTS==0 (first run) = catch-up all
 		}
 		fillSz := parseFloat(ord.Sz)
@@ -1190,13 +1151,11 @@ func (o *OKXExchange) reconcileFills() {
 			Side:      exchange.OrderSide(ord.Side),
 			Price:     parseFloat(ord.AvgPx),
 			Amount:    fillSz,
+			Fee:         parseFloat(ord.Fee),
+			FeeCurrency: ord.FeeCcy,
+			PnL:         parseFloat(ord.PnL),
 			Timestamp: time.UnixMilli(ts),
 		}
-
-		log.Info().
-			Str("order_id", ord.OrdID).
-			Str("side", ord.Side).
-			Msg("Reconciliation: detected filled order")
 
 		o.dispatchFill(trade)
 	}
@@ -1206,79 +1165,65 @@ func (o *OKXExchange) reconcileFills() {
 	o.reconcileMu.Unlock()
 }
 
-// reconnectPrivateWS reconnects and re-authenticates the private WebSocket.
+// reconnectPrivateWS retries until connected or shut down.
 func (o *OKXExchange) reconnectPrivateWS() {
 	o.wsPrivMu.Lock()
-	defer o.wsPrivMu.Unlock()
+	if o.wsPrivConn != nil {
+		o.wsPrivConn.Close()
+		o.wsPrivConn = nil
+	}
+	o.wsPrivMu.Unlock()
 
-	for i := 0; i < 5; i++ {
-		conn, _, err := websocket.DefaultDialer.Dial(wsURLPrivate, nil)
+	for backoff := time.Second; ; backoff = nextBackoff(backoff) {
+		if !sleepOrDone(backoff, o.wsDone) {
+			return
+		}
+		conn, err := o.connectPrivate()
 		if err != nil {
-			log.Error().Err(err).Int("attempt", i+1).Msg("Private WS reconnect failed")
-			time.Sleep(time.Duration(i+1) * 3 * time.Second)
+			log.Error().Err(err).Msg("Private WS reconnect failed")
 			continue
 		}
-
-		// Login
-		ts := WSTimestamp()
-		sign := Sign(ts, "GET", "/users/self/verify", "", o.config.SecretKey)
-		loginMsg := map[string]interface{}{
-			"op": "login",
-			"args": []map[string]string{
-				{
-					"apiKey":     o.config.APIKey,
-					"passphrase": o.config.Passphrase,
-					"timestamp":  ts,
-					"sign":       sign,
-				},
-			},
-		}
-		if err := conn.WriteJSON(loginMsg); err != nil {
+		o.wsPrivMu.Lock()
+		if isShutdown(o.wsDone) {
+			o.wsPrivMu.Unlock()
 			conn.Close()
-			continue
+			return
 		}
-		_, msg, err := conn.ReadMessage()
-		if err != nil {
-			conn.Close()
-			continue
-		}
-		var lr struct{ Event string `json:"event"` }
-		json.Unmarshal(msg, &lr)
-		if lr.Event == "error" {
-			conn.Close()
-			continue
-		}
-
-		// Re-subscribe orders
-		subMsg := map[string]interface{}{
-			"op": "subscribe",
-			"args": []map[string]string{
-				{"channel": "orders", "instType": "SWAP"},
-			},
-		}
-		if err := conn.WriteJSON(subMsg); err != nil {
-			conn.Close()
-			continue
-		}
-
 		o.wsPrivConn = conn
+		o.wsPrivMu.Unlock()
 		log.Info().Msg("Private WS reconnected and authenticated")
+		go o.reconcileFills() // pick up fills missed while disconnected
 		return
 	}
-	log.Error().Msg("Private WS reconnect exhausted all retries")
 }
 
 // Close shuts down the exchange client.
 func (o *OKXExchange) Close() error {
-	close(o.wsDone)
-	if o.wsConn != nil {
-		o.wsConn.Close()
-	}
-	if o.wsPrivConn != nil {
-		o.wsPrivConn.Close()
-	}
-	o.httpClient.CloseIdleConnections()
+	o.closeOnce.Do(func() {
+		close(o.wsDone)
+		o.wsPublic.close()
+		o.wsBusiness.close()
+		o.wsPrivMu.Lock()
+		if o.wsPrivConn != nil {
+			o.wsPrivConn.Close()
+		}
+		o.wsPrivMu.Unlock()
+		o.httpClient.CloseIdleConnections()
+	})
 	return nil
+}
+
+// normalizeBar maps "1h", "4h", "1d", "1w" to OKX's upper-case spelling. "m" is
+// left alone: OKX uses "1m" for a minute and "1M" for a month.
+func normalizeBar(tf string) string {
+	if tf == "" {
+		return tf
+	}
+	switch last := tf[len(tf)-1:]; last {
+	case "h", "d", "w":
+		return tf[:len(tf)-1] + strings.ToUpper(last)
+	}
+	return tf
 }
 
 // Helper: convert "BTC-USDT" → "BTC-USDT" (OKX uses same format)
@@ -1327,9 +1272,3 @@ func contains(ss []string, s string) bool {
 
 // Ensure OKXExchange implements Exchange interface at compile time.
 var _ exchange.Exchange = (*OKXExchange)(nil)
-
-// contextKey for storing context values
-type contextKey string
-
-// unused import guard
-var _ context.Context

@@ -2,6 +2,7 @@ package rsi
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/bengalm/mkk/pkg/eventbus"
 	"github.com/bengalm/mkk/pkg/exchange"
@@ -17,6 +18,7 @@ func init() {
 // RSIStrategy trades based on RSI overbought/oversold signals.
 type RSIStrategy struct {
 	strategy.BaseStrategy
+	mu         sync.Mutex // ticks and candles arrive on different goroutines
 	pair       string
 	timeframe  string
 	period     int
@@ -107,6 +109,8 @@ func (r *RSIStrategy) calculateRSI() {
 
 // OnTick checks TP/SL for open positions.
 func (r *RSIStrategy) OnTick(ticker exchange.Ticker) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.position == nil {
 		return
 	}
@@ -133,6 +137,8 @@ func (r *RSIStrategy) OnTick(ticker exchange.Ticker) {
 
 // OnCandle processes new candle data.
 func (r *RSIStrategy) OnCandle(candle exchange.Candle) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if candle.Pair != "" && candle.Pair != r.pair {
 		return
 	}
@@ -291,6 +297,8 @@ func (r *RSIStrategy) closePosition(price float64, reason string) {
 
 // Stats returns RSI strategy statistics.
 func (r *RSIStrategy) Stats() map[string]interface{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	currentRSI := 0.0
 	if len(r.rsiValues) > 0 {
 		currentRSI = r.rsiValues[len(r.rsiValues)-1]

@@ -256,16 +256,11 @@ func SuperTrend(highs, lows, closes []float64, period int, multiplier float64) (
 		}
 
 		prevST := st[idx-1]
-		// Adjust bands
-		if up < prevST || closes[idx-1] < prevST {
-			// keep upper band
+		// The active band only tightens: support rises, resistance falls
+		if dir[idx-1] == 1 {
+			up = math.Max(up, prevST)
 		} else {
-			up = prevST
-		}
-		if dn > prevST || closes[idx-1] > prevST {
-			// keep lower band
-		} else {
-			dn = prevST
+			dn = math.Min(dn, prevST)
 		}
 
 		if dir[idx-1] == 1 {

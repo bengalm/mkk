@@ -2,6 +2,7 @@ package dca
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/bengalm/mkk/pkg/eventbus"
@@ -17,6 +18,7 @@ func init() {
 // DCAStrategy implements Dollar Cost Averaging.
 type DCAStrategy struct {
 	strategy.BaseStrategy
+	mu             sync.Mutex // ticks and candles arrive on different goroutines
 	pair           string
 	totalInvest    float64 // total investment amount in quote currency
 	orderCount     int     // number of DCA orders
@@ -59,7 +61,8 @@ func (d *DCAStrategy) Init(config map[string]interface{}, ex exchange.Exchange, 
 	return d.placeDCAOrder()
 }
 
-// placeDCAOrder places a DCA buy order.
+// placeDCAOrder emits a DCA buy signal. The engine (live, paper or backtest)
+// executes it; placing the order here as well would buy twice.
 func (d *DCAStrategy) placeDCAOrder() error {
 	if d.ordersPlaced >= d.orderCount {
 		log.Info().Msg("DCA: all orders placed")
@@ -75,16 +78,6 @@ func (d *DCAStrategy) placeDCAOrder() error {
 
 	// Calculate base amount
 	amount := orderAmount / ticker.Last
-
-	_, err = d.Exchange().PlaceOrder(exchange.OrderRequest{
-		Pair:   d.pair,
-		Side:   exchange.Buy,
-		Type:   exchange.OrderMarket,
-		Amount: amount,
-	})
-	if err != nil {
-		return fmt.Errorf("place DCA order: %w", err)
-	}
 
 	d.ordersPlaced++
 	d.totalSpent += orderAmount
@@ -107,6 +100,7 @@ func (d *DCAStrategy) placeDCAOrder() error {
 		Pair:     d.pair,
 		Price:    ticker.Last,
 		Amount:   amount,
+		Type:     exchange.OrderMarket,
 		Strategy: "dca",
 		Reason:   fmt.Sprintf("DCA order #%d at %.2f, avg: %.2f", d.ordersPlaced, ticker.Last, d.avgPrice),
 	})
@@ -114,8 +108,17 @@ func (d *DCAStrategy) placeDCAOrder() error {
 	return nil
 }
 
+// closed ends the cycle. Without it every later tick would emit another exit.
+func (d *DCAStrategy) closed() {
+	d.totalSpent, d.totalAmount, d.avgPrice = 0, 0, 0
+	d.entryPrices = nil
+	d.ordersPlaced = d.orderCount // no further buys until restarted
+}
+
 // OnTick checks for take-profit and stop-loss.
 func (d *DCAStrategy) OnTick(ticker exchange.Ticker) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.totalAmount == 0 {
 		return
 	}
@@ -130,7 +133,7 @@ func (d *DCAStrategy) OnTick(ticker exchange.Ticker) {
 			Msg("DCA take profit triggered")
 
 		d.EmitSignal(strategy.TradeSignal{
-			Action:     strategy.ActionSell,
+			Action:     strategy.ActionCloseLong,
 			Pair:       d.pair,
 			Price:      ticker.Last,
 			Amount:     d.totalAmount,
@@ -139,6 +142,7 @@ func (d *DCAStrategy) OnTick(ticker exchange.Ticker) {
 			Strategy:   "dca",
 			Reason:     fmt.Sprintf("TP: pnl=%.2f%%", pnl*100),
 		})
+		d.closed()
 		return
 	}
 
@@ -150,7 +154,7 @@ func (d *DCAStrategy) OnTick(ticker exchange.Ticker) {
 			Msg("DCA stop loss triggered")
 
 		d.EmitSignal(strategy.TradeSignal{
-			Action:   strategy.ActionSell,
+			Action:   strategy.ActionCloseLong,
 			Pair:     d.pair,
 			Price:    ticker.Last,
 			Amount:   d.totalAmount,
@@ -159,6 +163,7 @@ func (d *DCAStrategy) OnTick(ticker exchange.Ticker) {
 			Strategy: "dca",
 			Reason:   fmt.Sprintf("SL: pnl=%.2f%%", pnl*100),
 		})
+		d.closed()
 		return
 	}
 
@@ -169,13 +174,17 @@ func (d *DCAStrategy) OnTick(ticker exchange.Ticker) {
 			log.Info().
 				Float64("drop", (1-ticker.Last/lastEntry)*100).
 				Msg("Price deviation triggered extra DCA")
-			d.placeDCAOrder()
+			if err := d.placeDCAOrder(); err != nil {
+				log.Error().Err(err).Msg("DCA order failed")
+			}
 		}
 	}
 }
 
 // OnCandle checks if it's time for the next DCA order.
 func (d *DCAStrategy) OnCandle(candle exchange.Candle) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.ordersPlaced >= d.orderCount {
 		return
 	}
@@ -192,7 +201,9 @@ func (d *DCAStrategy) OnCandle(candle exchange.Candle) {
 	}
 
 	if time.Since(d.lastOrderTime) >= intervalDur {
-		d.placeDCAOrder()
+		if err := d.placeDCAOrder(); err != nil {
+			log.Error().Err(err).Msg("DCA order failed")
+		}
 	}
 }
 
@@ -203,6 +214,8 @@ func (d *DCAStrategy) OnFill(trade exchange.Trade) {
 
 // Stats returns DCA statistics.
 func (d *DCAStrategy) Stats() map[string]interface{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return map[string]interface{}{
 		"pair":          d.pair,
 		"orders_placed": d.ordersPlaced,

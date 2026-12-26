@@ -1,5 +1,5 @@
 # Binaries
-mkk
+/mkk
 *.exe
 *.dll
 *.so
@@ -32,7 +32,7 @@ vendor/
 config.yaml
 mkk.log
 mkk.db
-mkk
+/mkk
 mkk.db-shm
 mkk.db-wal
 ai_signal.json
